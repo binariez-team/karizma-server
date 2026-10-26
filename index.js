@@ -1,4 +1,8 @@
 require("dotenv").config();
+// Every bare moment() still in the code reads Beirut time (D-20). Pinned here, once,
+// before any route or model loads; it used to be a side effect of loading
+// models/Dispose.model.js. New code takes its dates from utils/beirutTime.js instead.
+require("./utils/beirutTime").pinProcessTimezone();
 const express = require("express");
 const app = express();
 app.use(express.json());

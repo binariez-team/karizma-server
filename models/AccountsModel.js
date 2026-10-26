@@ -1,6 +1,10 @@
 const pool = require("../config/database");
 
 class Accounts {
+    // A partner's statement: the opening balance, then every line of the range in the
+    // order it happened. UNION ALL keeps every line (UNION would merge two identical
+    // ones), and lines of the same second follow the voucher, then the line id (date
+    // audit D-22), so the running balance is the same on every load.
     static async getAccountDetailsById(
         database_id,
         account_id,
@@ -24,6 +28,7 @@ class Accounts {
 			)
 			SELECT
 				NULL AS journal_id,
+				NULL AS journal_item_id,
                 NULL AS order_id,
 				NULL AS journal_date,
 				NULL AS journal_number,
@@ -36,10 +41,11 @@ class Accounts {
 			FROM
 				partner_balance pb
 
-			UNION
+			UNION ALL
 			(
 			SELECT
 			jv.journal_id,
+			ji.journal_item_id,
             COALESCE(SO.order_id, RO.order_id) AS order_id,
 			jv.journal_date AS journal_date,
 			jv.journal_number,
@@ -66,7 +72,7 @@ class Accounts {
 			AND jv.database_id = ?
 			)
 			ORDER BY
-			journal_date ASC`;
+			journal_date ASC, journal_id ASC, journal_item_id ASC`;
         const [rows] = await pool.query(query, [
             account_id,
             startDate,

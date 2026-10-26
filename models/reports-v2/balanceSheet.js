@@ -61,14 +61,16 @@ const P = require("./partner");
 //   snapshot's prices with the S5 fallback (a user row's 0 / NULL price takes the
 //   admin's price from the same snapshot, or his current price when he held none of it
 //   then); products flagged product_deleted in the snapshot are out (S7);
-// - cash, Whish (M20-AT), customer balances (M21 cut) and supplier balances (M22 cut)
-//   from the journal by voucher date, before the next day's 00:00;
+// - cash, Whish (M20-AT, by line date: a transfer counts for its receiver from its
+//   confirmation, Q7), customer balances (M21 cut) and supplier balances (M22 cut) from
+//   the journal by voucher date, before the next day's 00:00;
 // - deliveries dispatched before that cut and still unapproved at it (approved_at at
 //   or after it). An approved order with no approved_at was approved before the
 //   column was written (§7.2, before the snapshot job shipped), so before any month
 //   end on offer: it counts as approved;
-// - transfers dated before the cut and still unconfirmed: a later confirmation is
-//   dated on the transfer's own voucher, so it is already in the receiver's cash;
+// - transfers dated before the cut and not yet in the receiver's cash at it
+//   (metrics.pendingTransfersAt): still pending, or confirmed after the cut, since a
+//   confirmation dates the receiver's line (Q7, date audit D-12);
 // - a snapshot taken after its month ended (taken_at's day after snapshot_date) is
 //   flagged approximate;
 // - exposure: the same M30 call on the month-end segments, against today's cap (caps
@@ -355,10 +357,7 @@ async function getBalanceSheet({
                   () => pendingLinesAt(T, cut),
                   async () => closing(await M.cashAt(T, await ids(), cut, cut)),
                   async () => closing(await M.receivablesAt(T, cut, cut)),
-                  async () =>
-                      (await M.pendingTransfers(T)).filter(
-                          (x) => String(x.transfer_datetime) < cut,
-                      ),
+                  () => M.pendingTransfersAt(T, cut),
                   () => supplierBalancesAt(T, cut),
                   async () => M.outsideTill(T, await ids(), cut),
                   ...partnerThunks,

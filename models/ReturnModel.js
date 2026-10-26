@@ -1,7 +1,59 @@
 const pool = require("../config/database");
-const moment = require("moment-timezone");
 const Accounts = require("./AccountsModel");
 const { stampActors, ACTOR_COLUMNS, actorJoins } = require("./OrderActors");
+const {
+    nowBeirut,
+    resolveNewDatetime,
+    resolveEditedDatetime,
+} = require("../utils/beirutTime");
+
+// ##############################################################################################
+// ####################### dates (date audit 2026-10-25) ########################################
+// - One stamp per request: the return, its voucher and lines, its stock rows and its
+//   refund all take the same order_datetime (D-21: the refund used to read the clock a
+//   second time).
+// - Create (Q3, Q4): the picked day must lie from the first day of last month to today;
+//   today → now, a past day → 12:00:00 (the return page has no time picker). Refusals
+//   are 400 BAD_DATE naming order_datetime.
+// - Edit (Q5): same day → the stored date and time; another day → that day at the stored
+//   time, or the time picked in the edit dialog (it has one). Only a change is checked
+//   against the window, and a return dated before it keeps its date.
+// - Stock rows (D-01, D-09): RETURN and REVERSERETURN rows carry the return's datetime,
+//   its order_id (order_id_fk) and its RET number (transaction_notes). An edit replaces
+//   the return's own RETURN rows. Invariant: a return's linked RETURN rows are its
+//   current lines; every other row of it (unlinked rows written before 2026-10-25, and
+//   the linked REVERSERETURN rows that cancel them) nets to zero.
+// - Delete (Q6): the units leave again at the return's own datetime, the day its money
+//   is removed from (D-10).
+// - Refund (Q8): the "Payment Returned" voucher written with a return names it in
+//   journal_vouchers.reference_number (no reader uses that column for refunds) and is
+//   kept on the return's datetime by every edit, voucher and lines together.
+
+// The refund voucher of a return: the one naming it, else (a return saved before
+// 2026-10-25) the only unnamed refund to its customer at its exact datetime. null when
+// there is none, or the old match is ambiguous. A plain read: a locking one would scan
+// (and lock) every voucher of the database, stalling its checkouts; the UPDATE that
+// moves the refund locks just that row.
+const findRefund = async (connection, database_id, stored) => {
+    const [rows] = await connection.query(
+        `SELECT jv.journal_id, jv.reference_number FROM journal_vouchers jv
+        WHERE jv.database_id = ? AND jv.journal_description = 'Payment Returned' AND jv.is_deleted = 0
+        AND (jv.reference_number = ?
+            OR (jv.reference_number IS NULL AND jv.journal_date = ?
+                AND EXISTS (SELECT 1 FROM journal_items ji
+                    WHERE ji.journal_id_fk = jv.journal_id AND ji.partner_id_fk = ?)))
+        ORDER BY jv.journal_id`,
+        [
+            database_id,
+            stored.invoice_number,
+            stored.order_datetime,
+            stored.customer_id,
+        ],
+    );
+    const named = rows.filter((r) => r.reference_number === stored.invoice_number);
+    if (named.length) return named[0].journal_id;
+    return rows.length === 1 ? rows[0].journal_id : null;
+};
 
 // Raw body ids reach `?`, where mysql2 renders a JSON object as SQL: {"is_deleted":0}
 // -> `is_deleted` = 0, which turns e.g. the per-product cost UPDATE into one matching
@@ -103,17 +155,26 @@ class ReturnModel {
         }
     }
 
-    // `user_id` is the caller's users.user_id (token), recorded as the preparer
-    static async addReturn(database_id, order, items, payment, user_id) {
+    // `user_id` is the caller's users.user_id (token), recorded as the preparer.
+    // `now`: the request's Beirut stamp (requestNow).
+    static async addReturn(
+        database_id,
+        order,
+        items,
+        payment,
+        user_id,
+        now = nowBeirut(),
+    ) {
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
             assertItemIds(items);
 
-            moment.tz.setDefault("Asia/Beirut");
-            order.order_datetime = moment(order.order_datetime).format(
-                `YYYY-MM-DD ${moment().format("HH:mm:ss")}`,
-            );
+            // Q3/Q4: the picked day, inside the window; now today, 12:00:00 on a past day
+            order.order_datetime = resolveNewDatetime(order.order_datetime, {
+                field: "order_datetime",
+                now,
+            });
 
             // generate invoice_number
             let [[{ number }]] = await connection.query(
@@ -226,17 +287,25 @@ class ReturnModel {
                 items.forEach((element) => {
                     product_id = element["product_id"];
                     quantity = element["quantity"];
-                    params = params.concat([product_id, database_id, quantity]);
-                    //add order_items to inventory transactions
-                    queries += `INSERT INTO inventory_transactions (product_id_fk, database_id, quantity, transaction_type) VALUES (?,?,?, 'RETURN');`;
+                    params = params.concat([
+                        product_id,
+                        database_id,
+                        quantity,
+                        order.order_datetime,
+                        order_id,
+                        order.invoice_number,
+                    ]);
+                    //add order_items to inventory transactions: the return's datetime,
+                    //linked to it (D-01, D-09)
+                    queries += `INSERT INTO inventory_transactions (product_id_fk, database_id, quantity, transaction_type, transaction_datetime, order_id_fk, transaction_notes) VALUES (?, ?, ?, 'RETURN', ?, ?, ?);`;
                 });
                 await connection.query(queries, params);
             }
 
             if (payment) {
-                payment.payment_date = moment(payment.payment_date).format(
-                    `YYYY-MM-DD ${moment().format("HH:mm:ss")}`,
-                );
+                // the refund is paid with the return: its datetime, never the body's
+                // payment_date, and it names the return so it can follow it (Q8)
+                payment.payment_date = order.order_datetime;
 
                 let [[{ number }]] = await connection.query(
                     `SELECT IFNULL(MAX(CAST(SUBSTRING(journal_number , 4) AS UNSIGNED)), 1000) + 1 AS number FROM journal_vouchers jv where journal_number like 'PAY%'`,
@@ -245,12 +314,13 @@ class ReturnModel {
                 let payment_number = `PAY${number.toString().padStart(4, "0")}`;
 
                 //insert to vouchers and journal_items
-                let query = `INSERT INTO journal_vouchers ( database_id, journal_number, journal_date, journal_description, total_value) VALUES (?, ?, ?, ?, ?)`;
+                let query = `INSERT INTO journal_vouchers ( database_id, journal_number, journal_date, journal_description, reference_number, total_value) VALUES (?, ?, ?, ?, ?, ?)`;
                 const [journal_voucher] = await connection.query(query, [
                     database_id,
                     payment_number,
                     payment.payment_date,
                     "Payment Returned",
+                    order.invoice_number,
                     payment.amount,
                 ]);
 
@@ -301,8 +371,8 @@ class ReturnModel {
     }
 
     // edit return — `user_id` is the caller's users.user_id (token), recorded as the
-    // last editor
-    static async editReturn(database_id, order, items, user_id) {
+    // last editor; `now`: the request's Beirut stamp (requestNow)
+    static async editReturn(database_id, order, items, user_id, now = nowBeirut()) {
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
@@ -317,6 +387,27 @@ class ReturnModel {
                 [order_id, database_id],
             );
             if (!orderCheck) throw new Error("Order not found");
+
+            // Q5: the stored date and time unless the day (or the picked time) changed;
+            // a change must stay inside the window (Q3). Refused before any write.
+            const order_datetime = resolveEditedDatetime(
+                order.order_datetime,
+                orderCheck.order_datetime,
+                { field: "order_datetime", now, withTime: true },
+            );
+
+            // fix invoice number
+            order.invoice_number = `RET${order.invoice_number.padStart(
+                4,
+                "0",
+            )}`;
+
+            // the refund paid with this return, moved with it below (Q8)
+            const refund_id = await findRefund(
+                connection,
+                database_id,
+                orderCheck,
+            );
 
             // update inventory qty for deleted items
             let inventoryQueries = "";
@@ -340,28 +431,51 @@ class ReturnModel {
                 -1,
             );
 
-            // add deleted items to inventory transactions
-            // REVERSERETURN cancels a RETURN, so it must carry the opposite sign.
-            // Every reader sums `quantity` as stored (AdminStockModel.js:44,
-            // UserStockModel.js:35, ReportModel.js:19) — none of them flip the sign,
-            // so a positive row here would add the returned stock a second time.
-            await connection.query(
-                `INSERT INTO inventory_transactions (product_id_fk, database_id, transaction_type, quantity) SELECT product_id, ?, 'REVERSERETURN', -quantity FROM return_order_items WHERE order_id = ?`,
-                [database_id, order_id],
+            // Take the old lines' units back out. The return's own RETURN rows are
+            // replaced, as a sale edit replaces its SALE rows (D-09). A return saved before
+            // its rows were linked has none: its unlinked rows are cancelled instead, by
+            // linked REVERSERETURN rows at its stored datetime (Q6), which stay.
+            const [ownRows] = await connection.query(
+                `DELETE FROM inventory_transactions WHERE order_id_fk = ? AND transaction_type = 'RETURN' AND database_id = ?`,
+                [order_id, database_id],
             );
+            if (ownRows.affectedRows === 0) {
+                // REVERSERETURN cancels a RETURN, so it must carry the opposite sign.
+                // Every reader sums `quantity` as stored (AdminStockModel.js:44,
+                // UserStockModel.js:35, ReportModel.js:19) — none of them flip the sign,
+                // so a positive row here would add the returned stock a second time.
+                await connection.query(
+                    `INSERT INTO inventory_transactions (product_id_fk, database_id, transaction_type, transaction_datetime, quantity, order_id_fk, transaction_notes) SELECT product_id, ?, 'REVERSERETURN', ?, -quantity, ?, ? FROM return_order_items WHERE order_id = ?`,
+                    [
+                        database_id,
+                        orderCheck.order_datetime,
+                        order_id,
+                        orderCheck.invoice_number,
+                        order_id,
+                    ],
+                );
+            }
             // ...then blend the replacement lines in, at their own recorded cost. Reading
-            // on-hand here sees the REVERSERETURN rows above already applied, which is
-            // correct: the old lines are gone by this point.
+            // on-hand here sees the old units already taken out, which is correct: the
+            // old lines are gone by this point.
             await ReturnModel.applyReturnCost(connection, database_id, items, 1);
 
-            //add order_items to inventory transactions
+            //add order_items to inventory transactions: the return's (new) datetime,
+            //linked to it (D-01, D-09)
             items.forEach((element) => {
                 product_id = element.product_id;
                 quantity = element.quantity;
                 // update inventory
                 // parameterized: values were interpolated into SQL with multipleStatements on
-                inventoryParams.push(product_id, database_id, quantity);
-                inventoryQueries += `INSERT INTO inventory_transactions (product_id_fk, database_id, transaction_type, quantity) VALUES (?, ?, 'RETURN', ?);`;
+                inventoryParams.push(
+                    product_id,
+                    database_id,
+                    quantity,
+                    order_datetime,
+                    order_id,
+                    order.invoice_number,
+                );
+                inventoryQueries += `INSERT INTO inventory_transactions (product_id_fk, database_id, transaction_type, quantity, transaction_datetime, order_id_fk, transaction_notes) VALUES (?, ?, 'RETURN', ?, ?, ?, ?);`;
             });
             await connection.query(inventoryQueries, inventoryParams);
 
@@ -388,16 +502,8 @@ class ReturnModel {
 
             // insert the new order
 
-            // fix date
-            order.order_datetime = moment(order.order_datetime).format(
-                `YYYY-MM-DD ${moment().format("HH:mm:ss")}`,
-            );
-
-            // fix invoice number
-            order.invoice_number = `RET${order.invoice_number.padStart(
-                4,
-                "0",
-            )}`;
+            // the date resolved above (Q5)
+            order.order_datetime = order_datetime;
 
             //insert transactions to new journal_items approch
             let query = `INSERT INTO journal_vouchers (database_id, journal_date, journal_number,journal_description, total_value) VALUES (?, ?, ?, ?, ?)`;
@@ -477,6 +583,19 @@ class ReturnModel {
                 [invoice_map],
             );
 
+            // Q8: the refund moves with the return — its voucher and both lines take the
+            // return's datetime, and it names the return (an old one is named from now on)
+            if (refund_id !== null) {
+                await connection.query(
+                    `UPDATE journal_vouchers SET journal_date = ?, reference_number = ? WHERE journal_id = ? AND database_id = ?`,
+                    [order_datetime, order.invoice_number, refund_id, database_id],
+                );
+                await connection.query(
+                    `UPDATE journal_items SET journal_date = ? WHERE journal_id_fk = ?`,
+                    [order_datetime, refund_id],
+                );
+            }
+
             await connection.commit();
             return new_order.insertId;
         } catch (error) {
@@ -537,12 +656,19 @@ class ReturnModel {
                 -1,
             );
 
-            // add deleted items to inventory transactions
+            // add deleted items to inventory transactions, at the return's own datetime
+            // and linked to it (Q6: the return never happened)
             // REVERSERETURN cancels a RETURN, so it must carry the opposite sign —
-            // see the note on the same statement in editOrder above.
+            // see the note on the same statement in editReturn above.
             await connection.query(
-                `INSERT INTO inventory_transactions (product_id_fk, database_id, transaction_type, quantity) SELECT product_id, ?, 'REVERSERETURN', -quantity FROM return_order_items WHERE order_id = ?`,
-                [database_id, order_id],
+                `INSERT INTO inventory_transactions (product_id_fk, database_id, transaction_type, transaction_datetime, quantity, order_id_fk, transaction_notes) SELECT product_id, ?, 'REVERSERETURN', ?, -quantity, ?, ? FROM return_order_items WHERE order_id = ?`,
+                [
+                    database_id,
+                    orderCheck.order_datetime,
+                    orderCheck.order_id,
+                    orderCheck.invoice_number,
+                    order_id,
+                ],
             );
 
             //delete voucher and items

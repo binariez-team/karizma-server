@@ -1,8 +1,8 @@
 const crypto = require("crypto");
 const pool = require("../config/database");
 const Account = require("./AccountsModel");
-const moment = require("moment-timezone");
 const { toCents, toMoney } = require("./reports-v2/money");
+const { bounds, parseDay, nowBeirut } = require("../utils/beirutTime");
 
 // ---------------------------------------------------------------- cash corrections
 //
@@ -1292,8 +1292,23 @@ LIMIT ? OFFSET ?`,
     }
 
     // get cash transaction history
+    // The opening balance of `start`, then every line of the range on `accountNumber`
+    // (531 Cash / 532 Whish) of this database, in the order it happened. UNION ALL keeps
+    // two identical lines of the same second (UNION merged them, and the running balance
+    // the client builds from these rows then missed one of each pair: date audit D-06),
+    // and lines of the same second follow the voucher, then the line id (D-22). `start`
+    // and `end` are inclusive 'YYYY-MM-DD' days; a malformed one is a 400 BAD_DATE.
+    //
+    // A line is dated by its voucher, except the receiving side of a transfer: the one
+    // line posted for another database than its voucher's, dated when the receiver
+    // confirmed it (owner decision Q7). Where an edited payment's lines drifted from
+    // their voucher, the voucher is the right date (Q9).
     static async getCashTransactions(start, end, database_id, accountNumber) {
+        const { lo, hi } = bounds(parseDay(start, "start"), parseDay(end, "end"));
         const [account] = await Account.getIdByAccountNumber(accountNumber);
+
+        const lineDate = `CASE WHEN ji.database_id <=> jv.database_id THEN jv.journal_date
+                ELSE COALESCE(ji.journal_date, jv.journal_date) END`;
 
         let query = `WITH partner_balance AS (
             SELECT
@@ -1305,7 +1320,7 @@ LIMIT ? OFFSET ?`,
                 journal_vouchers jv ON ji.journal_id_fk = jv.journal_id
             WHERE
                 ji.account_id_fk = ?
-                AND Date(jv.journal_date) < ?
+                AND ${lineDate} < ?
                 AND ji.database_id = ?
                 AND ji.is_deleted = 0
         )
@@ -1318,41 +1333,46 @@ LIMIT ? OFFSET ?`,
             COALESCE(pb.credit, 0) AS credit,
 			NULL as notes,
 
-            COALESCE(pb.debit, 0) - COALESCE(pb.credit, 0) AS balance
+            COALESCE(pb.debit, 0) - COALESCE(pb.credit, 0) AS balance,
+            NULL AS journal_id,
+            NULL AS journal_item_id
         FROM
             partner_balance pb
 
-        UNION
+        UNION ALL
         (
         SELECT
-        DATE(jv.journal_date) AS journal_date,
-        jv.journal_date AS journal_datetime,
+        DATE(${lineDate}) AS journal_date,
+        ${lineDate} AS journal_datetime,
         jv.journal_number,
         jv.journal_description,
         ji.debit,
         ji.credit,
 		ji.notes,
-        NULL AS balance
+        NULL AS balance,
+        jv.journal_id,
+        ji.journal_item_id
         FROM
         journal_items ji
         INNER JOIN
         journal_vouchers jv ON jv.journal_id = ji.journal_id_fk
         WHERE
         ji.account_id_fk  = ?
-        AND DATE(jv.journal_date) BETWEEN ? AND ?
+        AND ${lineDate} >= ?
+        AND ${lineDate} < ?
         AND ji.is_deleted = 0
         AND ji.database_id = ?
         )
         ORDER BY
-        journal_datetime ASC`;
+        journal_datetime ASC, journal_id ASC, journal_item_id ASC`;
 
         const [rows] = await pool.query(query, [
             account.id,
-            start,
+            lo,
             database_id,
             account.id,
-            start,
-            end,
+            lo,
+            hi,
             database_id,
         ]);
         return rows;
@@ -1364,8 +1384,9 @@ LIMIT ? OFFSET ?`,
         try {
             await connection.beginTransaction();
 
-            moment.tz.setDefault("Asia/Beirut");
-            const transfer_date = moment().format(`YYYY-MM-DD HH:mm:ss`);
+            // dated now, by the server's Beirut clock (one stamp for the voucher and both
+            // lines; date audit D-20)
+            const transfer_date = nowBeirut();
 
             //insert to vouchers and journal_items
             let query = `INSERT INTO journal_vouchers ( database_id, journal_date, journal_description, total_value) VALUES (?, ?, ?, ?)`;

@@ -1,11 +1,15 @@
 const moment = require("moment-timezone");
 const { badRange } = require("./errors");
+const core = require("../../utils/beirutTime");
 
-// Dates of the reports (plan §3.3).
+// Dates of the reports (plan §3.3). The Beirut clock, the day bounds and the month
+// arithmetic live in utils/beirutTime.js (the server's one time helper); this file keeps
+// the report-only parts (ranges, trends, windows, settlement months) and its own export
+// names: here nowBeirut() is a MOMENT and nowString() the stamp string.
 //
 // Stored datetimes are Beirut wall clock and the pool sets no time zone, so "now" is
-// always moment.tz(TZ) — never bare moment() (write paths mutate moment.tz.setDefault,
-// SellOrdersModel) and never MySQL NOW()/CURDATE().
+// always moment.tz(TZ) — never bare moment() (it reads the process default, which only
+// index.js pins) and never MySQL NOW()/CURDATE().
 //
 // Ranges are inclusive 'YYYY-MM-DD' days, turned into half-open wall-clock bounds
 // [from 00:00:00, to+1 00:00:00) for `col >= ? AND col < ?` (never DATE(col), never
@@ -15,7 +19,7 @@ const { badRange } = require("./errors");
 // summer time AT midnight, so the Beirut moment of the last Sunday of March starts at
 // 01:00 and a diff across it comes out one day short. A calendar day has no time zone.
 
-const TZ = "Asia/Beirut";
+const { TZ, bounds, monthOf, addMonths } = core;
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_RANGE_DAYS = 1100;
 // The days a report range may cover (D-P6-S5). Outside them a request is a 400, not a
@@ -25,8 +29,8 @@ const FIRST_DAY = "2000-01-01";
 const LAST_DAY = "2099-12-31";
 const inWindow = (value) => value >= FIRST_DAY && value <= LAST_DAY;
 
-const nowBeirut = () => moment.tz(TZ);
-const nowString = () => nowBeirut().format("YYYY-MM-DD HH:mm:ss");
+const nowBeirut = core.nowMoment;
+const nowString = core.nowBeirut;
 
 // A strict 'YYYY-MM-DD' as a calendar-day moment, or null
 const day = (value) => {
@@ -36,12 +40,6 @@ const day = (value) => {
 };
 
 const daysInclusive = (from, to) => day(to).diff(day(from), "days") + 1;
-
-/** Half-open Beirut wall-clock bounds of the inclusive day range. */
-const bounds = (from, to) => ({
-    lo: `${from} 00:00:00`,
-    hi: `${day(to).add(1, "day").format("YYYY-MM-DD")} 00:00:00`,
-});
 
 /**
  * Read { from, to } off a request body. Both are required inclusive days from 2000 to
@@ -127,11 +125,8 @@ function bucketKeys(from, to, unit) {
 
 // ---------------------------------------------------------------- months (settlement)
 
-// 'YYYY-MM' months, as plain integers (year × 12 + month − 1): a month has no time zone
+// 'YYYY-MM' months (monthOf and addMonths come from utils/beirutTime.js)
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
-const monthIndex = (m) => Number(m.slice(0, 4)) * 12 + Number(m.slice(5, 7)) - 1;
-const monthAt = (i) =>
-    `${String(Math.floor(i / 12)).padStart(4, "0")}-${String((i % 12) + 1).padStart(2, "0")}`;
 
 /** A strict 'YYYY-MM' month, else 400 BAD_RANGE naming `field`. */
 function parseMonth(value, field) {
@@ -141,25 +136,19 @@ function parseMonth(value, field) {
     return value;
 }
 
-/** The Beirut month of `now`, 'YYYY-MM'. */
-const monthOf = (now = nowBeirut()) => now.format("YYYY-MM");
-
 /** The last full (closed) Beirut month before `now`'s, 'YYYY-MM'. */
-const lastFullMonth = (now = nowBeirut()) => monthAt(monthIndex(monthOf(now)) - 1);
-
-/** The month `n` months after `m` (before it when `n` is negative), 'YYYY-MM'. */
-const addMonths = (m, n) => monthAt(monthIndex(m) + n);
+const lastFullMonth = (now = nowBeirut()) => addMonths(monthOf(now), -1);
 
 /** Half-open wall-clock bounds of a month: [m-01 00:00:00, next month-01 00:00:00). */
 const monthBounds = (m) => ({
     lo: `${m}-01 00:00:00`,
-    hi: `${monthAt(monthIndex(m) + 1)}-01 00:00:00`,
+    hi: `${addMonths(m, 1)}-01 00:00:00`,
 });
 
 /** Every month from `a` to `b`, both included, oldest first ([] when a > b). */
 function monthsBetween(a, b) {
     const months = [];
-    for (let i = monthIndex(a); i <= monthIndex(b); i++) months.push(monthAt(i));
+    for (let m = a; m <= b; m = addMonths(m, 1)) months.push(m);
     return months;
 }
 

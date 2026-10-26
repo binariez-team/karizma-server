@@ -1,7 +1,10 @@
 const pool = require("../config/database");
-// const moment = require("moment");
-const moment = require("moment-timezone");
 const InventoryCosting = require("./InventoryCosting");
+const {
+    nowBeirut,
+    resolveNewDatetime,
+    resolveEditedDatetime,
+} = require("../utils/beirutTime");
 const { AppError } = require("../middleware/errorHandler");
 const { actorId, stampActors } = require("./OrderActors");
 
@@ -67,14 +70,13 @@ function toAmount(value, field) {
     return value;
 }
 
-// order_datetime as stored: the date the body picked, at the current Beirut time. A
-// string moment can't read used to reach the SQL as "Invalid date" and fail there.
-function toOrderDatetime(value) {
-    moment.tz.setDefault("Asia/Beirut");
-    const date = typeof value === "string" ? moment(value) : null;
-    if (!date?.isValid()) throw new Error("Invalid order_datetime");
-    return date.format(`YYYY-MM-DD ${moment().format("HH:mm:ss")}`);
-}
+// order_datetime (the dispatch time) is decided by utils/beirutTime.js (date audit
+// 2026-10-25, owner decisions Q3–Q5): the screens send a day (date-only picker), which
+// must lie between the first day of last month and today (else a 400 naming
+// order_datetime). On create, today means now and a past day 12:00:00; on edit, the same
+// day keeps the stored date AND time, and another day keeps the stored time of day. The
+// sender's DELIVER rows always carry that same time, never MySQL's clock (UTC on
+// production) nor the time of an edit.
 
 // deliver_orders.notes is VARCHAR(255) utf8mb4: null, or a string of at most 255
 // characters (code points, as MySQL counts them).
@@ -270,7 +272,10 @@ class DeliverInvoice {
                 throw new Error("Invalid order");
             }
             if (!Array.isArray(items)) throw new Error("Invalid items");
-            const order_datetime = toOrderDatetime(order.order_datetime);
+            const order_datetime = resolveNewDatetime(order.order_datetime, {
+                field: "order_datetime",
+                now: nowBeirut(),
+            });
             const total_price = toAmount(order.total_price, "total_price");
             const notes = toNotes(order.notes);
 
@@ -343,17 +348,18 @@ class DeliverInvoice {
                     },
                 );
 
-                // add record to inventory transactions
+                // add record to inventory transactions, at the dispatch time
                 // parameterized: values were interpolated into SQL with multipleStatements on
                 // (the line's values come from the request body, checked by lineOf)
                 await connection.query(
-                    `INSERT INTO inventory_transactions (product_id_fk, database_id, quantity, transaction_type, transaction_notes, order_id_fk) VALUES (?, ?, ?, 'DELIVER', ?, ?);`,
+                    `INSERT INTO inventory_transactions (product_id_fk, database_id, quantity, transaction_type, transaction_notes, order_id_fk, transaction_datetime) VALUES (?, ?, ?, 'DELIVER', ?, ?, ?);`,
                     [
                         line.product_id,
                         user.database_id,
                         -line.quantity,
                         invoice_number,
                         order_id,
+                        order_datetime,
                     ],
                 );
 
@@ -410,7 +416,6 @@ class DeliverInvoice {
             // a malformed id gets the same answer as an unknown one
             const order_id = toId(order.order_id);
             if (!order_id) throw new Error("approved");
-            const order_datetime = toOrderDatetime(order.order_datetime);
             const total_price = toAmount(order.total_price, "total_price");
             const notes = toNotes(order.notes);
 
@@ -418,12 +423,22 @@ class DeliverInvoice {
             // looked up by order_id alone, any login of any tenant (staff included) could
             // rewrite another tenant's pending delivery. Another tenant's, a deleted or an
             // unknown order all get the same "approved" answer; the edit dialog only
-            // opens the caller's own live sends
+            // opens the caller's own live sends. FOR UPDATE, as approval reads it: an
+            // approval (or a delete) running at the same moment waits for this edit
+            // instead of both acting on a pending order.
             let [[checkPending]] = await connection.query(
-                `SELECT * FROM deliver_orders WHERE order_id = ? AND is_approved = 0 AND is_deleted = 0 AND admin_id_fk = ?`,
+                `SELECT * FROM deliver_orders WHERE order_id = ? AND is_approved = 0 AND is_deleted = 0 AND admin_id_fk = ? FOR UPDATE`,
                 [order_id, user.database_id],
             );
             if (!checkPending) throw new Error("approved");
+
+            // Q5: the stored dispatch date and time unless the day changes (D-05: every
+            // save used to move it to the time of the edit)
+            const order_datetime = resolveEditedDatetime(
+                order.order_datetime,
+                checkPending.order_datetime,
+                { field: "order_datetime", now: nowBeirut() },
+            );
 
             // an edit can re-point the delivery, so the create rule applies here too,
             // against the order's stored sender (the caller's tenant, per the lookup
@@ -515,18 +530,20 @@ class DeliverInvoice {
                     },
                 );
 
-                // add admin record to inventory transactions
+                // add admin record to inventory transactions, at the dispatch time
+                // (the document's, kept above), not at the time of the edit
                 // parameterized: values were interpolated into SQL with multipleStatements on
                 // (the line's values come from the body, checked by lineOf; the invoice
                 // number is the stored one, never the body's)
                 await connection.query(
-                    `INSERT INTO inventory_transactions (product_id_fk, database_id, quantity, transaction_type, transaction_notes, order_id_fk) VALUES (?, ?, ?, 'DELIVER', ?, ?);`,
+                    `INSERT INTO inventory_transactions (product_id_fk, database_id, quantity, transaction_type, transaction_notes, order_id_fk, transaction_datetime) VALUES (?, ?, ?, 'DELIVER', ?, ?, ?);`,
                     [
                         line.product_id,
                         user.database_id,
                         -line.quantity,
                         checkPending.invoice_number,
                         order_id,
+                        order_datetime,
                     ],
                 );
             }
@@ -546,14 +563,17 @@ class DeliverInvoice {
         try {
             await connection.beginTransaction();
 
+            // is_deleted = 0 and FOR UPDATE: the stock comes back through reversal rows
+            // below, so a second delete of the same order (a double click, a retry, an
+            // old screen) must find nothing instead of returning the goods twice
             let [[checkPending]] = await connection.query(
-                `SELECT * FROM deliver_orders WHERE order_id = ? AND is_approved = 0 AND admin_id_fk = ?`,
+                `SELECT * FROM deliver_orders WHERE order_id = ? AND is_approved = 0 AND is_deleted = 0 AND admin_id_fk = ? FOR UPDATE`,
                 [order_id, database_id],
             );
             if (!checkPending) throw new Error("approved");
 
             // Return the dispatched value to the sender at the cost it left at, before
-            // the ledger delete below returns the quantity. See the same block in
+            // the reversal rows below return the quantity. See the same block in
             // update() for why this cannot run after either statement.
             const [oldLines] = await connection.query(
                 `SELECT product_id, quantity, avg_cost_usd
@@ -571,9 +591,25 @@ class DeliverInvoice {
                 1,
             );
 
+            // The delivery never happened (as a deleted sale or return, owner decision Q6):
+            // each sender DELIVER row is cancelled by a REVERSEDELIVER row at the dispatch
+            // time, linked to the order and its number. The DELIVER rows used to be
+            // hard-deleted, which erased the dispatch from the stock history (D-05). A
+            // reversal row rather than is_deleted = 1, because not every stock reader
+            // filters is_deleted (AdminStockModel and ReportModel sum every row), while
+            // every one of them counts REVERSEDELIVER.
             await connection.query(
-                `DELETE FROM inventory_transactions WHERE transaction_type = 'DELIVER' AND order_id_fk = ? AND database_id = ?`,
-                [order_id, database_id],
+                `INSERT INTO inventory_transactions (product_id_fk, database_id, quantity, transaction_type, transaction_notes, order_id_fk, transaction_datetime)
+                SELECT product_id_fk, database_id, -quantity, 'REVERSEDELIVER', ?, order_id_fk, ?
+                FROM inventory_transactions
+                WHERE transaction_type = 'DELIVER' AND order_id_fk = ? AND database_id = ? AND is_deleted = 0
+                ORDER BY transaction_id`,
+                [
+                    checkPending.invoice_number,
+                    checkPending.order_datetime,
+                    order_id,
+                    database_id,
+                ],
             );
 
             //delete invoice items

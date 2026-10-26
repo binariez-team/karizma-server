@@ -1,6 +1,6 @@
 const pool = require("../config/database");
 const Accounts = require("./AccountsModel");
-const moment = require("moment-timezone");
+const { nowBeirut } = require("../utils/beirutTime");
 const { AppError } = require("../middleware/errorHandler");
 
 // One answer for a malformed id, a missing one, another tenant's customer and one
@@ -81,15 +81,15 @@ class Customer {
     }
 
     // update customer debts
+    // Correct Debt has no date field: the correction is dated now, by the server's
+    // Beirut clock (date audit D-19). The device clock the dialog sends as
+    // transaction_datetime is ignored.
     static async addManualDebt(data, database_id) {
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
 
-            moment.tz.setDefault("Asia/Beirut");
-            data.transaction_datetime = moment(
-                data.transaction_datetime
-            ).format(`YYYY-MM-DD HH:mm:ss`);
+            data.transaction_datetime = nowBeirut();
 
             // create journal voucher
             let query = `INSERT INTO journal_vouchers (database_id, journal_date, journal_description, journal_notes, total_value) VALUES (?, ?, ?, ?, ?)`;

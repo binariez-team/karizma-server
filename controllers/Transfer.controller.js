@@ -1,5 +1,11 @@
-const moment = require("moment-timezone");
 const Transfer = require("../models/TransferModel");
+const {
+    requestNow,
+    resolveNewDatetime,
+    parseDay,
+    parseClientDate,
+    handleDateError,
+} = require("../utils/beirutTime");
 
 // One answer for a missing id, another tenant's transfer, a deleted one or one the
 // caller is on the wrong side of (only the sender edits/deletes, only the receiver
@@ -49,19 +55,8 @@ const checkTransferBody = (data, { create }) => {
     }
     data.money_account = moneyAccount;
 
-    // A missing date has always meant "now" (moment(undefined)); anything else must
-    // parse to a year DATETIME can hold, or the INSERT/UPDATE fails with a 500
-    // (moment formats an unparseable value as "Invalid date").
-    if (data.transfer_datetime == null) {
-        data.transfer_datetime = undefined;
-    } else {
-        const when = isScalar(data.transfer_datetime)
-            ? moment(data.transfer_datetime)
-            : null;
-        if (!when?.isValid() || when.year() < 1000 || when.year() > 9999) {
-            return "Invalid date";
-        }
-    }
+    // transfer_datetime is checked where it is resolved (create below, update in the
+    // model against the stored one): a refused date is a 400 naming the field.
 
     // Only create reads customer_id (the item's partner); the dialog never sends it.
     if (create && data.customer_id != null) {
@@ -102,15 +97,55 @@ exports.getTransferAccounts = async (req, res, next) => {
     }
 };
 
+// The Transfer History search (date audit D-15). Every key is optional and read
+// explicitly: transfer_number (part of a TRA number), start_date / end_date (inclusive
+// 'YYYY-MM-DD' days of the send date), other_database_id (the other shop, either
+// direction) and to_database_id (the receiver). Builds that sent the form as it was
+// (invoice_number, order_date = one day, possibly an ISO instant) are still understood;
+// user_id was never a filter and is ignored. Returns the criteria, or an error message;
+// a malformed day throws a DateError (400 naming the field).
+const readSearch = (body) => {
+    const q = body && typeof body === "object" ? body : {};
+    const criteria = {};
+
+    const number = q.transfer_number ?? q.invoice_number;
+    if (number != null && number !== "") {
+        if (!isScalar(number)) return { invalid: "Invalid search" };
+        criteria.transfer_number = String(number);
+    }
+
+    if (q.order_date != null && q.order_date !== "") {
+        const { day } = parseClientDate(q.order_date, "order_date");
+        criteria.start_date = day;
+        criteria.end_date = day;
+    }
+    for (const field of ["start_date", "end_date"]) {
+        if (q[field] != null && q[field] !== "") {
+            criteria[field] = parseDay(q[field], field);
+        }
+    }
+
+    for (const field of ["other_database_id", "to_database_id"]) {
+        if (q[field] != null && q[field] !== "") {
+            criteria[field] = toId(q[field]);
+            if (!criteria[field]) return { invalid: "Invalid search" };
+        }
+    }
+    return { criteria };
+};
+
 // get all transfers
 exports.getAll = async (req, res, next) => {
     try {
         const { database_id } = req.user;
-        const criteria = req.body;
+        const { criteria, invalid } = readSearch(req.body);
+        if (invalid) {
+            return res.status(400).json({ message: invalid });
+        }
         const transfers = await Transfer.getAll(database_id, criteria);
         res.status(200).json(transfers);
     } catch (error) {
-        next(error);
+        handleDateError(error, res, next);
     }
 };
 
@@ -124,6 +159,12 @@ exports.createTransfer = async (req, res, next) => {
         if (invalid) {
             return res.status(400).json({ message: invalid });
         }
+        // Q3/Q4: the picker is date-only, so today is now and a past day (from the first
+        // day of last month) is 12:00; none sent means now
+        transferData.transfer_datetime = resolveNewDatetime(
+            transferData.transfer_datetime,
+            { field: "transfer_datetime", now: requestNow(req) },
+        );
         transferData.to_database_id = toId(transferData.to_database_id);
         const created =
             transferData.to_database_id &&
@@ -134,7 +175,7 @@ exports.createTransfer = async (req, res, next) => {
         io.emit("transferAdded", transferData.to_database_id);
         res.status(200).json();
     } catch (error) {
-        next(error);
+        handleDateError(error, res, next);
     }
 };
 
@@ -156,6 +197,7 @@ exports.updateTransfer = async (req, res, next) => {
             database_id,
             transfer_id,
             transferData,
+            requestNow(req),
         );
         if (result.status !== Transfer.OK) {
             return sendRefusal(res, result.status);
@@ -165,7 +207,7 @@ exports.updateTransfer = async (req, res, next) => {
         io.emit("transferUpdated", result.to_database_id);
         res.status(200).json({ message: "Transfer updated successfully" });
     } catch (error) {
-        next(error);
+        handleDateError(error, res, next);
     }
 };
 
@@ -200,7 +242,11 @@ exports.confirmTransfer = async (req, res, next) => {
         if (!transfer_id) {
             return res.status(404).json(TRANSFER_NOT_FOUND);
         }
-        const result = await Transfer.confirmTransfer(database_id, transfer_id);
+        const result = await Transfer.confirmTransfer(
+            database_id,
+            transfer_id,
+            requestNow(req),
+        );
         if (result.status !== Transfer.OK) {
             return sendRefusal(res, result.status);
         }

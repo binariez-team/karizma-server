@@ -1,5 +1,6 @@
 const pool = require("../config/database");
 const bcrypt = require("bcryptjs");
+const { nowBeirut } = require("../utils/beirutTime");
 
 // No staff without an owner. A shop (tenant) has an owner while it has an admin login —
 // the admin's shop always has one — or a live user login:
@@ -96,11 +97,12 @@ class User {
         // is not recorded as one
         if (User.isOrphanStaff(rows)) return rows;
 
-        // update last login
-        await pool.query(
-            `UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE username = ?`,
+        // update last login, by the server's Beirut clock: MySQL's CURRENT_TIMESTAMP is
+        // UTC on production (date audit D-01)
+        await pool.query(`UPDATE users SET last_login = ? WHERE username = ?`, [
+            nowBeirut(),
             username,
-        );
+        ]);
         return rows;
     }
 

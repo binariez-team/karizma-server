@@ -1,6 +1,18 @@
 const pool = require("../config/database");
-const moment = require("moment-timezone");
-const InventoryCosting = require("./InventoryCosting");
+const { AppError } = require("../middleware/errorHandler");
+const { nowBeirut, resolveNewDatetime } = require("../utils/beirutTime");
+
+// A count or an amount of the dispose header, as the stock page's dialog sends it: a
+// finite number or a plain decimal string. Anything else is refused before it is bound
+// (an object bound to `?` would expand into `key` = value SQL).
+function toHeaderNumber(value, field) {
+    const valid =
+        typeof value === "number"
+            ? Number.isFinite(value)
+            : typeof value === "string" && /^-?\d+(\.\d+)?$/.test(value);
+    if (!valid) throw new AppError(`Invalid ${field}`, 400);
+    return value;
+}
 
 class UserProduct {
     static async getAll(database_id) {
@@ -130,30 +142,47 @@ class UserProduct {
         );
     }
 
-    // dispose
+    // dispose (the stock page's dialog). Editing or deleting a disposal goes through
+    // /dispose/:id (Dispose.model.js); this route's old edit and delete were retired
+    // (date audit D-24): the edit wrote an unlinked REVERSEDISPOSE row at MySQL's clock
+    // and the delete left it behind, inflating stock.
     static async dispose(database_id, info, products) {
         const connection = await pool.getConnection();
-        moment.tz.setDefault("Asia/Beirut");
 
         try {
             await connection.beginTransaction();
 
-            info.dispose_datetime = moment(info.dispose_datetime).format(
-                `YYYY-MM-DD ${moment().format("HH:mm:ss")}`,
-            );
-            info.database_id = database_id;
+            // The dialog's date-only picker (utils/beirutTime.js): today, or no date, is
+            // now; a past day is 12:00:00 that day; never in the future (disposals have
+            // no back-dating window). It used to be the picked day at the current time.
+            const dispose_datetime = resolveNewDatetime(info.dispose_datetime, {
+                field: "dispose_datetime",
+                now: nowBeirut(),
+                window: false,
+            });
 
             let [[{ number }]] = await connection.query(
                 `SELECT IFNULL(MAX(CAST(SUBSTRING(invoice_number , 4) AS UNSIGNED)), 1000) + 1 AS number FROM dispose_products`,
             );
 
-            info.invoice_number = `DIS${number.toString().padStart(4, "0")}`;
-
-            let query = `INSERT INTO dispose_products SET ?`;
+            // The header is built from its known fields, never bound as the body is:
+            // `SET ?` with the body let a caller write any column (is_deleted,
+            // dispose_id, ...). Same keys, in the order the dialog sends them.
+            const header = {
+                dispose_datetime,
+                products_number: toHeaderNumber(
+                    info.products_number,
+                    "products_number",
+                ),
+                total_count: toHeaderNumber(info.total_count, "total_count"),
+                total_cost: toHeaderNumber(info.total_cost, "total_cost"),
+                database_id,
+                invoice_number: `DIS${number.toString().padStart(4, "0")}`,
+            };
 
             const [result] = await connection.query(
                 `INSERT INTO dispose_products SET ?`,
-                info,
+                header,
             );
             let dispose_items = products.map((product) => [
                 result.insertId,
@@ -167,14 +196,14 @@ class UserProduct {
                 [dispose_items],
             );
 
-            query = `INSERT INTO inventory_transactions (database_id, product_id_fk, transaction_type, transaction_datetime, quantity, order_id_fk)
+            const query = `INSERT INTO inventory_transactions (database_id, product_id_fk, transaction_type, transaction_datetime, quantity, order_id_fk)
 			VALUES ?;`;
 
             const values = products.map((product) => [
                 database_id,
                 product.product_id,
                 "DISPOSE",
-                info.dispose_datetime,
+                dispose_datetime,
                 -product.quantity,
                 result.insertId,
             ]);
@@ -183,179 +212,6 @@ class UserProduct {
 
             await connection.commit();
             return result.insertId;
-        } catch (error) {
-            await connection.rollback();
-            throw error;
-        } finally {
-            connection.release();
-        }
-    }
-
-    static async updateDispose(database_id, info, products) {
-        const connection = await pool.getConnection();
-        moment.tz.setDefault("Asia/Beirut");
-        try {
-            await connection.beginTransaction();
-
-            //delete old dispose
-            //check existing order for user
-            let [[disposeCheck]] = await connection.query(
-                `
-				SELECT * FROM dispose_products WHERE dispose_id = ? AND database_id = ? AND is_deleted = 0`,
-                [info.dispose_id, database_id],
-            );
-            if (!disposeCheck) throw new Error("Order not found");
-
-            //fix datetime
-            info.dispose_datetime = moment(info.dispose_datetime).format(
-                `YYYY-MM-DD ${moment().format("HH:mm:ss")}`,
-            );
-
-            // Put the ORIGINAL lines' value back at the cost they were written off at,
-            // before the REVERSEDISPOSE rows return their quantity below. Restoring at
-            // today's average instead would leak the drift since the dispose was made.
-            // The replacement lines are a fresh outflow and correctly leave the average
-            // alone.
-            const [oldLines] = await connection.query(
-                // is_deleted = 0: a soft-deleted line has already been written back
-                // and must not be restored a second time.
-                `SELECT product_id, quantity, unit_cost
-				FROM dispose_products_items WHERE dispose_id = ? AND is_deleted = 0`,
-                [info.dispose_id],
-            );
-            await InventoryCosting.restoreDisposedValue(
-                connection,
-                database_id,
-                oldLines,
-            );
-
-            //inventory_transactions
-            await connection.query(
-                `INSERT INTO inventory_transactions (product_id_fk, database_id, transaction_type, quantity) SELECT product_id, ?, 'REVERSEDISPOSE', quantity FROM dispose_products_items WHERE dispose_id = ? AND is_deleted = 0`,
-                [database_id, info.dispose_id],
-            );
-
-            let query = `DELETE FROM dispose_products_items WHERE dispose_id = ?;`;
-            await connection.query(query, [info.dispose_id]);
-
-            /////////////////add new dispose//////////////
-
-            // Re-stamp every replacement line with the average as it stands NOW, not the
-            // figure the client captured when it opened the dialog. The restore above
-            // already moved the pool, so the client's number is stale: the outflow below
-            // relieves value at the current average, and storing anything else would make
-            // the recorded loss disagree with the value actually removed — and would make
-            // a later delete restore the wrong amount.
-            const currentAvg = await InventoryCosting.currentAverages(
-                connection,
-                database_id,
-                products.map((p) => p.product_id),
-            );
-            const costOf = (product) => {
-                const server = currentAvg.get(product.product_id) || 0;
-                return server > 0 ? server : product.unit_cost;
-            };
-
-            // The header total drives the loss report (ReportModel.getDisposes), so it has
-            // to be rebuilt from the same costs, or the report and the lines disagree.
-            info.total_cost = products.reduce(
-                (sum, product) =>
-                    sum +
-                    (Number(product.quantity) || 0) * Number(costOf(product)),
-                0,
-            );
-
-            query = `UPDATE dispose_products SET ? WHERE dispose_id = ?;`;
-            await connection.query(query, [info, info.dispose_id]);
-
-            let dispose_items = products.map((product) => [
-                info.dispose_id,
-                product.product_id,
-                product.quantity,
-                costOf(product),
-            ]);
-
-            await connection.query(
-                `INSERT INTO dispose_products_items ( dispose_id, product_id, quantity, unit_cost ) VALUES ?`,
-                [dispose_items],
-            );
-
-            // order_id_fk is required: both delete paths remove DISPOSE rows by
-            // `order_id_fk = dispose_id` (UserStockModel.deleteDispose and
-            // Dispose.model.delete), so a replacement row written without it can never
-            // be reversed — the delete matches nothing and the stock stays out
-            // permanently while the value is restored.
-            query = `INSERT INTO inventory_transactions (database_id, product_id_fk, transaction_type, transaction_datetime, quantity, order_id_fk)
-			VALUES ?;`;
-
-            // DISPOSE takes stock out, so the quantity is stored negative — same as
-            // addDispose above and Dispose.model.js:109. Readers sum `quantity` as
-            // stored and never flip the sign, so a positive row here turns an edited
-            // dispose into a stock increase of +q instead of a decrease of -q.
-            const values = products.map((product) => [
-                database_id,
-                product.product_id,
-                "DISPOSE",
-                info.dispose_datetime,
-                -product.quantity,
-                info.dispose_id,
-            ]);
-
-            await connection.query(query, [values]);
-
-            await connection.commit();
-            return info.dispose_id;
-        } catch (error) {
-            await connection.rollback();
-            throw error;
-        } finally {
-            connection.release();
-        }
-    }
-
-    static async deleteDispose(database_id, dispose_id) {
-        const connection = await pool.getConnection();
-
-        try {
-            await connection.beginTransaction();
-
-            //check existing order for user
-            let [[disposeCheck]] = await connection.query(
-                `
-				SELECT * FROM dispose_products WHERE dispose_id = ? AND database_id = ? AND is_deleted = 0`,
-                [dispose_id, database_id],
-            );
-            if (!disposeCheck) throw new Error("Order not found");
-
-            // Put the written-off value back at the cost it was written off at, before
-            // the DISPOSE rows are removed below and return the quantity.
-            const [oldLines] = await connection.query(
-                // is_deleted = 0: a soft-deleted line has already been written back
-                // and must not be restored a second time.
-                `SELECT product_id, quantity, unit_cost
-				FROM dispose_products_items WHERE dispose_id = ? AND is_deleted = 0`,
-                [dispose_id],
-            );
-            await InventoryCosting.restoreDisposedValue(
-                connection,
-                database_id,
-                oldLines,
-            );
-
-            let query = `UPDATE dispose_products_items SET is_deleted = 1 WHERE dispose_id = ?;`;
-            await connection.query(query, [dispose_id]);
-
-            query = `UPDATE dispose_products SET is_deleted = 1 WHERE dispose_id = ?;`;
-            await connection.query(query, [dispose_id]);
-
-            // database_id keeps the delete inside this tenant — dispose_id is not
-            // tenant-scoped, so without it this could remove another tenant's rows.
-            await connection.query(
-                `DELETE FROM inventory_transactions WHERE transaction_type = 'DISPOSE' AND order_id_fk = ? AND database_id = ?`,
-                [dispose_id, database_id],
-            );
-
-            await connection.commit();
         } catch (error) {
             await connection.rollback();
             throw error;

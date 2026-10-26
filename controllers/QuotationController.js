@@ -1,6 +1,7 @@
 const Quotation = require("../models/QuotationModel");
 const { QuotationError, parseQuotation, parseSearch, isId } = Quotation;
 const { actorId } = require("../models/OrderActors");
+const { requestNow } = require("../utils/beirutTime");
 
 // Every logged-in user of the tenant may list, save, edit and delete quotations
 // (mounted behind `auth` only — no permission flag): they move no stock or money.
@@ -16,6 +17,9 @@ const fail = (error, res, next) =>
         ? res.status(error.statusCode).json(error.body)
         : next(error);
 
+// Every header answers with quotation_datetime (when it was saved) and priced_at /
+// priced_date (when its prices were last set: the save, then each edit — Q13).
+
 // POST /quotations — save the sell screen's cart as a quotation. 201 with the header.
 exports.create = async (req, res, next) => {
     try {
@@ -27,6 +31,7 @@ exports.create = async (req, res, next) => {
             database_id,
             actorId(req.user),
             data,
+            requestNow(req),
         );
         const quotation = await Quotation.getById(quotation_id, database_id);
         res.status(201).json(quotation);
@@ -92,6 +97,7 @@ exports.update = async (req, res, next) => {
             database_id,
             actorId(req.user),
             data,
+            requestNow(req),
         );
         const quotation = await Quotation.getById(quotation_id, database_id);
         res.status(200).json(quotation);

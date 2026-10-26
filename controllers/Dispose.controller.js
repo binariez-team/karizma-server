@@ -1,4 +1,5 @@
 const Dispose = require("../models/Dispose.model");
+const { handleDateError } = require("../utils/beirutTime");
 
 exports.createDispose = async (req, res, next) => {
     try {
@@ -33,7 +34,8 @@ exports.updateDispose = async (req, res, next) => {
         const result = await Dispose.update(database_id, info, items);
         res.status(200).json(result);
     } catch (error) {
-        next(error);
+        // a date that is not a real one, or in the future: 400 { code, message, field }
+        handleDateError(error, res, next);
     }
 };
 

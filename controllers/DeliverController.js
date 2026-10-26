@@ -3,6 +3,7 @@ const DeliverInvoice = require("../models/DeliverModel");
 const access = require("../models/reports-v2/access");
 const { ReportError, sendReportError } = require("../models/reports-v2/errors");
 const { parseCapCheckBody, getCapCheck } = require("../models/reports-v2/deliverCap");
+const { handleDateError } = require("../utils/beirutTime");
 
 // GET /deliver/recipients — { database_id, database_name } rows, the same for every
 // role. Also answers the deprecated /deliver/users and /user-deliver/users, so older
@@ -90,7 +91,8 @@ exports.createDeliverInvoice = async (req, res, next) => {
             message: "Order created successfully!",
         });
     } catch (error) {
-        next(error);
+        // a date outside the allowed days: 400 { code, message, field }
+        handleDateError(error, res, next);
     }
 };
 
@@ -108,7 +110,8 @@ exports.updateDeliverInvoice = async (req, res, next) => {
                 error: "Order has been approved by user!",
             });
         } else {
-            next(error);
+            // a date outside the allowed days: 400 { code, message, field }
+            handleDateError(error, res, next);
         }
     }
 };

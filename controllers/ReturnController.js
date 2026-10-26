@@ -1,5 +1,6 @@
 const ReturnModel = require("../models/ReturnModel");
 const { actorId } = require("../models/OrderActors");
+const { requestNow, handleDateError } = require("../utils/beirutTime");
 
 // Every returned line must bring back a positive quantity: the model books it as a
 // RETURN stock movement, so a negative line would REMOVE stock and post a negative
@@ -13,9 +14,20 @@ const invalidQuantity = (items) =>
         return !Number.isInteger(qty) || qty < 1;
     });
 
+// The order and its items, checked before they are read: a body without them used to
+// throw outside the try, which Express 4 does not catch, so the rejection went unhandled
+// and stopped the process.
+const isOrder = (order) =>
+    order !== null &&
+    typeof order === "object" &&
+    !Array.isArray(order) &&
+    Array.isArray(order.items);
+const NO_ITEMS = { message: "The return has no items" };
+
 exports.addReturn = async (req, res, next) => {
     const { database_id } = req.user;
-    const order = req.body.invoice;
+    const order = req.body?.invoice;
+    if (!isOrder(order)) return res.status(400).send(NO_ITEMS);
     const payment = req.body.payment;
     const items = order.items;
     delete order.items;
@@ -26,12 +38,15 @@ exports.addReturn = async (req, res, next) => {
     }
 
     try {
+        // the date rules (window, now / 12:00:00) are applied by the model with this
+        // request's Beirut stamp; a refused date is a 400 { code, message, field }
         const result = await ReturnModel.addReturn(
             database_id,
             order,
             items,
             payment,
-            actorId(req.user)
+            actorId(req.user),
+            requestNow(req)
         );
         const new_order = await ReturnModel.getAddedOrderById(
             result.order,
@@ -39,12 +54,13 @@ exports.addReturn = async (req, res, next) => {
         );
         res.status(201).json(new_order);
     } catch (error) {
-        next(error);
+        handleDateError(error, res, next);
     }
 };
 
 exports.editReturn = async (req, res, next) => {
     const order = req.body;
+    if (!isOrder(order)) return res.status(400).send(NO_ITEMS);
     const items = order.items;
     delete order.items;
     if (invalidQuantity(items)) {
@@ -59,11 +75,12 @@ exports.editReturn = async (req, res, next) => {
             database_id,
             order,
             items,
-            actorId(req.user)
+            actorId(req.user),
+            requestNow(req)
         );
         res.status(200).json(result);
     } catch (error) {
-        next(error);
+        handleDateError(error, res, next);
     }
 };
 

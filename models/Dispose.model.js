@@ -1,7 +1,6 @@
 const pool = require("../config/database");
-const moment = require("moment-timezone");
 const InventoryCosting = require("./InventoryCosting");
-moment.tz.setDefault("Asia/Beirut");
+const { nowBeirut, resolveEditedDatetime } = require("../utils/beirutTime");
 
 class Dispose {
     // create dispose
@@ -11,8 +10,8 @@ class Dispose {
         try {
             await connection.beginTransaction();
 
-            // based on server time
-            info.dispose_datetime = moment().format(`YYYY-MM-DD HH:mm:ss`);
+            // based on server time (Beirut, utils/beirutTime.js)
+            info.dispose_datetime = nowBeirut();
 
             // attach database_id
             info.database_id = database_id;
@@ -83,22 +82,36 @@ class Dispose {
 
             console.log(info);
 
-            // based on server time
-            // info.dispose_datetime = moment().format(`YYYY-MM-DD HH:mm:ss`);
-
             //check existing order for user
             let [[orderCheck]] = await connection.query(
-                // is_deleted = 0 is what stops a double restore. /user-stock/dispose
-                // SOFT-deletes (UserStockModel.deleteDispose flags the header and items)
-                // while this route HARD-deletes, so without the filter a dispose already
-                // written back by one route is still visible to the other — and
-                // restoreDisposedValue would put its value back a second time, with no
-                // quantity movement to match.
+                // is_deleted = 0 is what stops a double restore. The retired
+                // DELETE /user-stock/dispose/:id SOFT-deleted (it flagged the header and
+                // items, and such rows remain) while this route HARD-deletes, so without
+                // the filter a dispose already written back by one route is still visible
+                // to the other — and restoreDisposedValue would put its value back a
+                // second time, with no quantity movement to match.
                 `SELECT * FROM dispose_products
 				WHERE dispose_id = ? AND database_id = ? AND is_deleted = 0`,
                 [dispose_id, database_id],
             );
             if (!orderCheck) throw new Error("Dispose Order not found");
+
+            // The date as stored (D-11). The History picker resends the stored string
+            // untouched, or a p-calendar Date as an ISO 'Z' instant once it is changed,
+            // which used to reach MySQL raw and fail the whole edit. Read as Beirut wall
+            // clock: the same minute keeps the stored date and time, another time is the
+            // one picked; never in the future (disposals have no back-dating window).
+            // The header and every DISPOSE row below get this one value.
+            info.dispose_datetime = resolveEditedDatetime(
+                info.dispose_datetime,
+                orderCheck.dispose_datetime,
+                {
+                    field: "dispose_datetime",
+                    now: nowBeirut(),
+                    withTime: true,
+                    window: false,
+                },
+            );
 
             // Put the ORIGINAL lines' value back before their quantity returns, at the
             // cost the dispose was booked at. Deleting the DISPOSE rows below returns the
@@ -163,8 +176,6 @@ class Dispose {
             );
 
             // add new dispose
-            // based on server time
-            // info.dispose_datetime = moment().format(`YYYY-MM-DD HH:mm:ss`);
 
             // attach database_id
             info.database_id = database_id;
@@ -244,7 +255,7 @@ class Dispose {
             // wrong pool.
             const [[orderCheck]] = await connection.query(
                 // is_deleted = 0 — see the note in update(). The two dispose routes
-                // disagree on soft vs hard delete, so an already-written-back dispose
+                // disagreed on soft vs hard delete, so an already-written-back dispose
                 // must not be restorable again through this one.
                 `SELECT dispose_id FROM dispose_products
 				WHERE dispose_id = ? AND database_id = ? AND is_deleted = 0`,

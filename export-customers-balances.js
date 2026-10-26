@@ -3,7 +3,9 @@ const cron = require("node-cron");
 const path = require("path");
 const fs = require("fs");
 const { google } = require("googleapis");
+const moment = require("moment-timezone");
 const db = require("./config/database");
+const { TZ, nowMoment } = require("./utils/beirutTime");
 
 // Prepare exports directory
 const exportsFolder = path.join(__dirname, "exports");
@@ -18,22 +20,10 @@ oAuth2Client.setCredentials({ refresh_token: process.env.OAUTH_REFRESH_TOKEN });
 
 const drive = google.drive({ version: "v3", auth: oAuth2Client });
 
-// Convert date to Beirut timezone correctly
-function beirutDate() {
-    return new Date().toLocaleString("en-US", { timeZone: "Asia/Beirut" });
-}
-
-// Generate file timestamp - YYYY_MM_DD_HH_MM_SS
+// Generate file timestamp - YYYY_MM_DD_HH_MM_SS, Beirut wall clock
+const NAME_FORMAT = "YYYY_MM_DD_HH_mm_ss";
 function timestamp() {
-    const date = new Date(beirutDate());
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, "0");
-    const day = String(date.getDate()).padStart(2, "0");
-    const hours = String(date.getHours()).padStart(2, "0");
-    const minutes = String(date.getMinutes()).padStart(2, "0");
-    const seconds = String(date.getSeconds()).padStart(2, "0");
-
-    return `${year}_${month}_${day}_${hours}_${minutes}_${seconds}`;
+    return nowMoment().format(NAME_FORMAT);
 }
 
 // ☁ Upload to Google Drive
@@ -64,12 +54,14 @@ function escapeCSV(val) {
     return str;
 }
 
-// Parse the timestamp embedded in the export filename (Beirut local time)
+// Parse the timestamp embedded in the export filename, as Beirut wall clock in the zone's
+// own offset (+02:00 in winter, +03:00 in summer; date audit D-28)
 // Filename pattern: customers_balances_YYYY_MM_DD_HH_MM_SS.csv
 function parseExportDateFromName(file) {
-    const m = file.match(/customers_balances_(\d{4})_(\d{2})_(\d{2})_(\d{2})_(\d{2})_(\d{2})\.csv$/);
+    const m = file.match(/customers_balances_(\d{4}_\d{2}_\d{2}_\d{2}_\d{2}_\d{2})\.csv$/);
     if (!m) return null;
-    return new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}+03:00`);
+    const when = moment.tz(m[1], NAME_FORMAT, true, TZ);
+    return when.isValid() ? when.toDate() : null;
 }
 
 // 🧹 Cleanup local exports older than 1 day

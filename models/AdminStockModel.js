@@ -1,4 +1,5 @@
 const pool = require("../config/database");
+const { nowBeirut } = require("../utils/beirutTime");
 
 // Migration (run manually):
 // ALTER TABLE inventory_transactions MODIFY transaction_type ENUM('SALE','SUPPLY','RETURN',
@@ -133,10 +134,12 @@ class Product {
                 product
             );
 
+            // stamped from Node in Beirut time (date audit D-01), never by MySQL's
+            // clock, which runs in UTC on production
             if (data.quantity) {
                 await connection.query(
-                    `INSERT INTO inventory_transactions (product_id_fk, quantity, database_id, transaction_type, transaction_notes) VALUES (?, ?, ?, 'ADD', 'Initial Quantity');`,
-                    [rows.insertId, data.quantity, user.database_id]
+                    `INSERT INTO inventory_transactions (product_id_fk, quantity, database_id, transaction_type, transaction_notes, transaction_datetime) VALUES (?, ?, ?, 'ADD', 'Initial Quantity', ?);`,
+                    [rows.insertId, data.quantity, user.database_id, nowBeirut()]
                 );
             }
 
@@ -233,14 +236,16 @@ class Product {
                     previousAvgCost !== null &&
                     Math.abs(previousAvgCost - newAvgCost) >= 0.005
                 ) {
+                    // stamped from Node in Beirut time (D-01), as every ledger row
                     await connection.query(
                         `INSERT INTO inventory_transactions
-						(product_id_fk, database_id, transaction_type, quantity, transaction_notes)
-						VALUES (?, ?, 'REVALUE', 0, ?)`,
+						(product_id_fk, database_id, transaction_type, quantity, transaction_notes, transaction_datetime)
+						VALUES (?, ?, 'REVALUE', 0, ?, ?)`,
                         [
                             data.product_id,
                             user.database_id,
                             `avg_cost ${previousAvgCost.toFixed(2)} -> ${newAvgCost.toFixed(2)} by ${user.username ?? "?"} (user_id ${user.user_id ?? "?"})`,
+                            nowBeirut(),
                         ]
                     );
                 }
@@ -294,11 +299,14 @@ class Product {
         }
     }
 
-    // update stock qty manually
+    // update stock qty manually. `data` is built field by field in
+    // AdminStockController.addStockCorrection; the time is the server's, in Beirut
+    // (D-01), never MySQL's clock.
     static async updateStock(data) {
         if (data.transaction_type === "REMOVE") {
             data.quantity = -data.quantity;
         }
+        data.transaction_datetime = nowBeirut();
         let query = `INSERT INTO inventory_transactions SET ?`;
         await pool.query(query, data);
     }

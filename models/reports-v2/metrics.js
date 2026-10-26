@@ -371,15 +371,25 @@ async function supplierBalances(T) {
     return byTenant;
 }
 
+// The date of a cash or whish line (ji, on its voucher jv), as Cash History dates it
+// (BalanceModel.getCashTransactions): the voucher's, except the receiving side of a
+// transfer, the one line posted for another database than its voucher's, which counts
+// from when the receiver confirmed it (owner decision Q7, date audit D-12;
+// TransferModel.confirmTransfer dates that line). Until then the money is in transit:
+// out of the sender's cash and not yet in the receiver's.
+const CASH_LINE_DATE = `CASE WHEN ji.database_id <=> jv.database_id THEN jv.journal_date
+            ELSE COALESCE(ji.journal_date, jv.journal_date) END`;
+
 // M20 as of two cuts (M20-AT): opening at :lo and closing at :hi in one pass, by the
-// voucher date. Like M20 and the cash-flow query it filters only ji.is_deleted, so
-// opening + flows = closing exactly and the closing at today = GET /balance.
+// line date (CASH_LINE_DATE). Like M20 and the cash-flow query it filters only
+// ji.is_deleted, so opening + flows = closing exactly and the closing at today =
+// GET /balance.
 const CASH_AT_SQL = `/* rk:metrics.cash_at */
 SELECT ji.database_id,
-       ROUND(SUM(CASE WHEN ji.account_id_fk = ? AND jv.journal_date < ? THEN ji.debit - ji.credit ELSE 0 END),2) AS open_cash,
-       ROUND(SUM(CASE WHEN ji.account_id_fk = ? AND jv.journal_date < ? THEN ji.debit - ji.credit ELSE 0 END),2) AS open_whish,
-       ROUND(SUM(CASE WHEN ji.account_id_fk = ? AND jv.journal_date < ? THEN ji.debit - ji.credit ELSE 0 END),2) AS close_cash,
-       ROUND(SUM(CASE WHEN ji.account_id_fk = ? AND jv.journal_date < ? THEN ji.debit - ji.credit ELSE 0 END),2) AS close_whish
+       ROUND(SUM(CASE WHEN ji.account_id_fk = ? AND ${CASH_LINE_DATE} < ? THEN ji.debit - ji.credit ELSE 0 END),2) AS open_cash,
+       ROUND(SUM(CASE WHEN ji.account_id_fk = ? AND ${CASH_LINE_DATE} < ? THEN ji.debit - ji.credit ELSE 0 END),2) AS open_whish,
+       ROUND(SUM(CASE WHEN ji.account_id_fk = ? AND ${CASH_LINE_DATE} < ? THEN ji.debit - ji.credit ELSE 0 END),2) AS close_cash,
+       ROUND(SUM(CASE WHEN ji.account_id_fk = ? AND ${CASH_LINE_DATE} < ? THEN ji.debit - ji.credit ELSE 0 END),2) AS close_whish
 FROM journal_items ji JOIN journal_vouchers jv ON jv.journal_id = ji.journal_id_fk
 WHERE ji.database_id IN (?) AND ji.is_deleted = 0 AND ji.account_id_fk IN (?, ?)
 GROUP BY ji.database_id`;
@@ -458,18 +468,44 @@ FROM money_transfers
 WHERE is_approved = 0 AND is_deleted = 0 AND (from_database_id IN (?) OR to_database_id IN (?))
 ORDER BY transfer_datetime, transfer_id`;
 
+// As of a cut (a past month end, the end of a Financial range): sent before the cut and
+// not yet in the receiver's cash at it, i.e. no live receiving line dated before the cut
+// by CASH_LINE_DATE (Q7). Read from the line rather than is_approved / confirmed_at, so
+// it is the exact complement of cashAt at the same cut: a transfer confirmed after the
+// cut is in transit at it, a legacy one (its receiving line on the send date, confirmed_at
+// NULL) never was, and a confirmation made before the confirmed_at column existed is
+// still dated right. A future cut gives the pending transfers of now.
+const PENDING_TRANSFERS_AT_SQL = `/* rk:metrics.pending_transfers_at */
+SELECT mt.transfer_id, mt.transfer_number, mt.transfer_datetime, mt.amount, mt.money_account,
+       mt.from_database_id, mt.to_database_id
+FROM money_transfers mt
+WHERE mt.is_deleted = 0 AND mt.transfer_datetime < ?
+  AND (mt.from_database_id IN (?) OR mt.to_database_id IN (?))
+  AND NOT EXISTS (SELECT 1 FROM journal_items ji JOIN journal_vouchers jv ON jv.journal_id = ji.journal_id_fk
+                  WHERE ji.journal_id_fk = mt.journal_id AND ji.database_id = mt.to_database_id
+                    AND ji.is_deleted = 0 AND ${CASH_LINE_DATE} < ?)
+ORDER BY mt.transfer_datetime, mt.transfer_id`;
+
+const transferRow = (r) => ({
+    transfer_id: Number(r.transfer_id),
+    transfer_number: r.transfer_number ?? null,
+    transfer_datetime: r.transfer_datetime,
+    amount_c: toCents(r.amount),
+    money_account: String(r.money_account),
+    from_database_id: Number(r.from_database_id),
+    to_database_id: Number(r.to_database_id),
+});
+
 /** The transfers awaiting confirmation that T sends or receives, oldest first. */
 async function pendingTransfers(T) {
     const [rows] = await pool.query(PENDING_TRANSFERS_SQL, [T, T]);
-    return rows.map((r) => ({
-        transfer_id: Number(r.transfer_id),
-        transfer_number: r.transfer_number ?? null,
-        transfer_datetime: r.transfer_datetime,
-        amount_c: toCents(r.amount),
-        money_account: String(r.money_account),
-        from_database_id: Number(r.from_database_id),
-        to_database_id: Number(r.to_database_id),
-    }));
+    return rows.map(transferRow);
+}
+
+/** The transfers T sent or was sent that were in transit at `cut`, oldest first. */
+async function pendingTransfersAt(T, cut) {
+    const [rows] = await pool.query(PENDING_TRANSFERS_AT_SQL, [cut, T, T, cut]);
+    return rows.map(transferRow);
 }
 
 // ---------------------------------------------------------------- P&L components (M1–M13)
@@ -777,6 +813,8 @@ module.exports = {
     cashAt,
     receivablesAt,
     pendingTransfers,
+    pendingTransfersAt,
+    CASH_LINE_DATE,
     salesTotals,
     returnsTotals,
     disposals,

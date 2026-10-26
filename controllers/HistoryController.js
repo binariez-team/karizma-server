@@ -1,5 +1,6 @@
 const History = require("../models/HistoryModel");
 const Customer = require("../models/CustomersModel");
+const { handleDateError } = require("../utils/beirutTime");
 
 const INVALID_ORDER_IDS = { message: "Invalid order ids" };
 // Statements posts one id per statement row (invoices and returns mixed). Far
@@ -105,7 +106,8 @@ exports.fetchSalesHistory = async (req, res, next) => {
         let invoices = await History.fetchSalesHistory(database_id, criteria);
         res.status(200).send(invoices);
     } catch (error) {
-        next(error);
+        // a bad search date is a 400 naming its field (HistorySearch)
+        handleDateError(error, res, next);
     }
 };
 
@@ -138,7 +140,8 @@ exports.fetchProductsSalesHistory = async (req, res, next) => {
         );
         res.status(200).send(data);
     } catch (error) {
-        next(error);
+        // a bad search date is a 400 naming its field (HistorySearch)
+        handleDateError(error, res, next);
     }
 };
 
@@ -165,7 +168,8 @@ exports.fetchPaymentHistory = async (req, res, next) => {
         let payments = await History.fetchPaymentHistory(database_id, criteria);
         res.status(200).send(payments);
     } catch (error) {
-        next(error);
+        // a bad search date is a 400 naming its field (HistorySearch)
+        handleDateError(error, res, next);
     }
 };
 
@@ -176,7 +180,8 @@ exports.fetchReturnHistory = async (req, res, next) => {
         let returns = await History.fetchReturnHistory(database_id, criteria);
         res.status(200).send(returns);
     } catch (error) {
-        next(error);
+        // a bad search date is a 400 naming its field (HistorySearch)
+        handleDateError(error, res, next);
     }
 };
 
@@ -207,7 +212,8 @@ exports.fetchDisposeHistory = async (req, res, next) => {
         );
         res.status(200).send(disposals);
     } catch (error) {
-        next(error);
+        // a bad search date is a 400 naming its field (HistorySearch)
+        handleDateError(error, res, next);
     }
 };
 
@@ -218,6 +224,7 @@ exports.fetchDisposeItemsHistory = async (req, res, next) => {
         const data = await History.fetchDisposeItemsHistory(database_id, criteria);
         res.status(200).send(data);
     } catch (error) {
-        next(error);
+        // a bad search date is a 400 naming its field (HistorySearch)
+        handleDateError(error, res, next);
     }
 };

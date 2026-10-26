@@ -8,8 +8,9 @@ const BrandController = require("../controllers/BrandController");
 const { requirePermission } = require("../middleware/auth");
 
 router.post("/dispose", UserStockController.disposeProducts);
-router.put("/dispose", UserStockController.updateDispose);
-router.delete("/dispose/:id", UserStockController.deleteDispose);
+// retired (410): edit and delete go through /dispose/:id
+router.put("/dispose", UserStockController.disposeRetired);
+router.delete("/dispose/:id", UserStockController.disposeRetired);
 
 router.patch("/visibility", UserStockController.updateVisibility);
 

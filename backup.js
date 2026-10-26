@@ -6,6 +6,8 @@ const fs = require('fs');
 const zlib = require('zlib');
 const { pipeline } = require('stream/promises');
 const { google } = require('googleapis');
+const moment = require('moment-timezone');
+const { TZ, nowMoment } = require('./utils/beirutTime');
 
 const parsedRetention = parseInt(process.env.BACKUP_RETENTION_DAYS, 10);
 const BACKUP_RETENTION_DAYS = Number.isFinite(parsedRetention) ? parsedRetention : 3;
@@ -34,26 +36,12 @@ const drive = google.drive({ version: 'v3', auth: oAuth2Client });
 //         .replace(/ /g, '_');
 // }
 
-// Convert date to Beirut timezone correctly
-function beirutDate() {
-    return new Date().toLocaleString("en-US", { timeZone: "Asia/Beirut" });
-}
-
-// Generate file timestamp - YYYY-MM-DD_HH-MM-SS_AM
+// File timestamp, Beirut wall clock: YYYY-MM-DD_HH-mm-ss (date audit D-28). Zero-padded
+// so names sort by time, and no space or colon, so a copy to a Windows or FAT drive
+// keeps the name.
+const NAME_FORMAT = 'YYYY-MM-DD_HH-mm-ss';
 function timestamp() {
-    const date = new Date(beirutDate());
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, "0");
-    const day = String(date.getDate()).padStart(2, "0");
-    let hours = date.getHours();
-    const minutes = String(date.getMinutes()).padStart(2, "0");
-    const seconds = String(date.getSeconds()).padStart(2, "0");
-
-    // const ampm = hours >= 12 ? "PM" : "AM";
-    // hours = hours % 12 || 12;
-    // hours = String(hours).padStart(2, "0");
-
-    return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`;
+    return nowMoment().format(NAME_FORMAT);
 }
 
 // ☁ Upload to Google Drive
@@ -74,13 +62,18 @@ async function uploadToDrive(filePath, fileName) {
     }
 }
 
-// Parse the timestamp embedded in the backup filename (Beirut local time)
-// Filename pattern: <BACKUP_NAME>_YYYY-MM-DD HH:MM:SS.sql.gz
+// Parse the timestamp embedded in the backup filename, as Beirut wall clock in the zone's
+// own offset (+02:00 in winter, +03:00 in summer; a fixed +03:00 aged winter files an
+// hour early). Filename patterns: <BACKUP_NAME>_YYYY-MM-DD_HH-mm-ss.sql.gz, and the older
+// <BACKUP_NAME>_YYYY-MM-DD H:mm:ss.sql.gz (hour not padded) still on disk.
 function parseBackupDateFromName(file) {
-    const m = file.match(/_(\d{4}-\d{2}-\d{2}) (\d{1,2}):(\d{2}):(\d{2})\.sql\.gz$/);
+    const m =
+        file.match(/_(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})\.sql\.gz$/) ||
+        file.match(/_(\d{4}-\d{2}-\d{2}) (\d{1,2}):(\d{2}):(\d{2})\.sql\.gz$/);
     if (!m) return null;
     const hh = String(m[2]).padStart(2, '0');
-    return new Date(`${m[1]}T${hh}:${m[3]}:${m[4]}+03:00`);
+    const when = moment.tz(`${m[1]} ${hh}:${m[3]}:${m[4]}`, 'YYYY-MM-DD HH:mm:ss', true, TZ);
+    return when.isValid() ? when.toDate() : null;
 }
 
 // 🧹 Cleanup Local Backups

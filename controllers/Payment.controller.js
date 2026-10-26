@@ -1,4 +1,9 @@
 const Payment = require("../models/PaymentModel");
+const {
+    requestNow,
+    resolveNewDatetime,
+    handleDateError,
+} = require("../utils/beirutTime");
 
 // One answer for a missing id, another tenant's voucher, a deleted one or a voucher
 // that is not a payment (invoice, return, manual debt correction...), so ids cannot
@@ -47,6 +52,16 @@ const checkPaymentBody = (paymentData, { moneyAccount }) => {
     return null;
 };
 
+// The datetime of a new payment (date audit Q3/Q4): the dialog's date and time (its
+// picker shows both), from the first day of last month up to now; none sent means now.
+// A refused date throws a DateError (400 naming payment_date).
+const newPaymentDate = (paymentData, now) =>
+    resolveNewDatetime(paymentData.payment_date, {
+        field: "payment_date",
+        withTime: true,
+        now,
+    });
+
 exports.addCustomerPayment = async (req, res, next) => {
     try {
         const { database_id } = req.user;
@@ -55,6 +70,7 @@ exports.addCustomerPayment = async (req, res, next) => {
         if (invalid) {
             return res.status(400).json({ message: invalid });
         }
+        paymentData.payment_date = newPaymentDate(paymentData, requestNow(req));
         paymentData.account_id = toId(paymentData.account_id);
         const payment_id =
             paymentData.account_id &&
@@ -67,7 +83,7 @@ exports.addCustomerPayment = async (req, res, next) => {
 
         res.status(200).json(result);
     } catch (error) {
-        next(error);
+        handleDateError(error, res, next);
     }
 };
 
@@ -82,7 +98,11 @@ exports.editCustomerPayment = async (req, res, next) => {
         paymentData.journal_id = toId(paymentData.journal_id);
         const updated =
             paymentData.journal_id &&
-            (await Payment.editCustomerPayment(database_id, paymentData));
+            (await Payment.editCustomerPayment(
+                database_id,
+                paymentData,
+                requestNow(req),
+            ));
         if (!updated) {
             return res.status(404).json(PAYMENT_NOT_FOUND);
         }
@@ -94,7 +114,7 @@ exports.editCustomerPayment = async (req, res, next) => {
 
         res.status(200).json(result);
     } catch (error) {
-        next(error);
+        handleDateError(error, res, next);
     }
 };
 
@@ -128,6 +148,7 @@ exports.addSupplierPayment = async (req, res, next) => {
         if (invalid) {
             return res.status(400).json({ message: invalid });
         }
+        paymentData.payment_date = newPaymentDate(paymentData, requestNow(req));
         paymentData.account_id = toId(paymentData.account_id);
         const created =
             paymentData.account_id &&
@@ -137,7 +158,7 @@ exports.addSupplierPayment = async (req, res, next) => {
         }
         res.status(200).json();
     } catch (error) {
-        next(error);
+        handleDateError(error, res, next);
     }
 };
 
@@ -152,12 +173,16 @@ exports.editSupplierPayment = async (req, res, next) => {
         paymentData.journal_id = toId(paymentData.journal_id);
         const updated =
             paymentData.journal_id &&
-            (await Payment.editSupplierPayment(database_id, paymentData));
+            (await Payment.editSupplierPayment(
+                database_id,
+                paymentData,
+                requestNow(req),
+            ));
         if (!updated) {
             return res.status(404).json(PAYMENT_NOT_FOUND);
         }
         res.status(200).json();
     } catch (error) {
-        next(error);
+        handleDateError(error, res, next);
     }
 };

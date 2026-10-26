@@ -9,7 +9,46 @@ const {
     REVIEWER_COLUMN,
     reviewerJoin,
 } = require("./OrderActors");
-const moment = require("moment-timezone");
+const {
+    DateError,
+    nowBeirut,
+    parseClientDate,
+    plusSeconds,
+} = require("../utils/beirutTime");
+
+// ##############################################################################################
+// ####################### dates (date audit 2026-10-25) ########################################
+// - Q1: a sale is dated now, by the server: the request's one Beirut stamp (the
+//   controller's requestNow). The client's order_datetime is ignored: the sell screen
+//   has no date field, and the day it sent could be a stale one (a screen or a draft
+//   left open overnight, D-02). A converted quotation takes the same stamp.
+// - D-01: every stock row is written with an explicit transaction_datetime, never the
+//   column default (MySQL's clock, UTC on production): SALE rows take the invoice's
+//   datetime.
+// - D-21: a checkout payment is the invoice + 1 s on the wall clock, never past the
+//   invoice's day (plusSeconds); equal stamps are ordered by id.
+// - Q2: Edit Invoice keeps the stored order_datetime. A body naming another date is
+//   refused (400 BAD_DATE, field order_datetime) instead of answering "updated" without
+//   saving it (D-07).
+// - Q6: deleting a sale means it never happened: the units come back at the invoice's
+//   own datetime, the day its money is removed from (D-10).
+
+// Q2: the sale date is read-only on edit. Absent/blank, the stored day, or the stored
+// datetime to the minute (what the edit dialog round-trips) passes; anything else is a
+// DateError, and an unreadable value one too.
+const assertSaleDateKept = (value, stored) => {
+    if (value === undefined || value === null || value === "") return;
+    const { day, datetime } = parseClientDate(value, "order_datetime");
+    const kept = datetime
+        ? datetime.slice(0, 16) === stored.slice(0, 16)
+        : day === stored.slice(0, 10);
+    if (!kept) {
+        throw new DateError(
+            "order_datetime",
+            "The date of a sale cannot be changed.",
+        );
+    }
+};
 
 // ##############################################################################################
 // ####################### "needs review" flag on sales invoices ################################
@@ -81,15 +120,13 @@ const REVIEW_ROW_SELECT = `SELECT
             ${reviewerJoin("O")}
             WHERE O.database_id = ? AND O.needs_review = 1 AND O.is_deleted = 0`;
 
-const reviewNow = () =>
-    moment().tz("Asia/Beirut").format("YYYY-MM-DD HH:mm:ss");
-
 class SellOrders {
     // add order — `user_id` is the caller's users.user_id (token), recorded as the preparer.
     // `quotation_id` (optional, unvalidated body value): the saved quotation this invoice
     // was converted from; it is marked converted in this transaction, or ignored.
     // `needs_review` (boolean, validated by the controller): flag the invoice for the
     // owner's review. Only `true` flags it.
+    // `now`: the request's Beirut stamp (requestNow); the invoice's date (Q1).
     static async addOrder(
         order,
         items,
@@ -98,15 +135,16 @@ class SellOrders {
         user_id,
         quotation_id = null,
         needs_review = false,
+        now = nowBeirut(),
     ) {
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
 
-            moment.tz.setDefault("Asia/Beirut");
-            order.order_datetime = moment(order.order_datetime).format(
-                `YYYY-MM-DD ${moment().format("HH:mm:ss")}`,
-            );
+            // Q1: dated now by the server, whatever the body says. The invoice, its
+            // voucher and lines, its SALE rows, its payments (+1 s) and the converted
+            // quotation all take this one stamp.
+            order.order_datetime = now;
 
             // ##############################################################################################
             // ####################### create journal voucher and journal items #############################
@@ -278,11 +316,12 @@ class SellOrders {
                         product_id,
                         database_id,
                         quantity,
+                        order.order_datetime,
                         order_id,
                         invoice_number,
                     ]);
-                    //add order_items to inventory transactions
-                    queries += `INSERT INTO inventory_transactions (product_id_fk, database_id, quantity, transaction_type, order_id_fk, transaction_notes) VALUES (?, ?, -?, 'SALE', ?, ?);`;
+                    //add order_items to inventory transactions, at the invoice's datetime (D-01)
+                    queries += `INSERT INTO inventory_transactions (product_id_fk, database_id, quantity, transaction_type, transaction_datetime, order_id_fk, transaction_notes) VALUES (?, ?, -?, 'SALE', ?, ?, ?);`;
                 });
                 await connection.query(queries, params);
             }
@@ -292,9 +331,7 @@ class SellOrders {
 
                 // register cash payment
                 if (payment.cash_amount) {
-                    payment.payment_date = moment(order.order_datetime)
-                        .add(1, "seconds")
-                        .format(`YYYY-MM-DD HH:mm:ss`);
+                    payment.payment_date = plusSeconds(order.order_datetime, 1);
 
                     let [[{ number }]] = await connection.query(
                         `SELECT IFNULL(MAX(CAST(SUBSTRING(journal_number , 4) AS UNSIGNED)), 1000) + 1 AS number FROM journal_vouchers jv where journal_number like 'PAY%'`,
@@ -350,9 +387,7 @@ class SellOrders {
 
                 // register whish payment
                 if (payment.whish_amount) {
-                    payment.payment_date = moment(order.order_datetime)
-                        .add(1, "seconds")
-                        .format(`YYYY-MM-DD HH:mm:ss`);
+                    payment.payment_date = plusSeconds(order.order_datetime, 1);
 
                     const [[{ number }]] = await connection.query(
                         `SELECT IFNULL(MAX(CAST(SUBSTRING(journal_number , 4) AS UNSIGNED)), 1000) + 1 AS number FROM journal_vouchers jv where journal_number like 'PAY%'`,
@@ -420,6 +455,7 @@ class SellOrders {
                     quotation_id,
                     order_id,
                     database_id,
+                    order.order_datetime,
                 );
             }
 
@@ -477,6 +513,9 @@ class SellOrders {
                 [order_id, database_id],
             );
             if (!orderCheck) throw new Error("Order not found");
+
+            // Q2: the date is read-only — refused here, before anything is rewritten
+            assertSaleDateKept(order.order_datetime, orderCheck.order_datetime);
 
             // The stored order_type is authoritative — never the request body. A cash
             // invoice posts to the money accounts (531/532) and a debt invoice to
@@ -702,10 +741,7 @@ class SellOrders {
 
             // insert the new order
 
-            // fix date
-            // order.order_datetime = moment(order.order_datetime).format(
-            // 	`YYYY-MM-DD ${moment().format("HH:mm:ss")}`
-            // );
+            // the stored date and time, always (Q2, checked above)
             order.order_datetime = orderCheck.order_datetime;
 
             // fix invoice number
@@ -970,10 +1006,19 @@ class SellOrders {
                 );
             }
 
-            // add deleted items to inventory transactions
+            // add deleted items to inventory transactions, at the invoice's own datetime
+            // (Q6): the sale never happened, so its units are back from the moment they
+            // left, as its voucher and lines go from that day. order_id_fk stays NULL —
+            // the stock screens read a DELETE row with an order id as a deleted purchase
+            // (reports-v2 productHistory) — and the invoice number is in the notes.
             await connection.query(
-                `INSERT INTO inventory_transactions (product_id_fk, database_id, transaction_type, quantity, transaction_notes) SELECT product_id, ?, 'DELETE', quantity, ? FROM sales_order_items WHERE order_id = ? AND is_deleted = 0`,
-                [database_id, orderCheck.invoice_number, order_id],
+                `INSERT INTO inventory_transactions (product_id_fk, database_id, transaction_type, transaction_datetime, quantity, transaction_notes) SELECT product_id, ?, 'DELETE', ?, quantity, ? FROM sales_order_items WHERE order_id = ? AND is_deleted = 0`,
+                [
+                    database_id,
+                    orderCheck.order_datetime,
+                    orderCheck.invoice_number,
+                    order_id,
+                ],
             );
 
             //delete voucher and items
@@ -1128,7 +1173,7 @@ class SellOrders {
             `UPDATE sales_orders SET reviewed_by_user_id = ?, reviewed_at = ?
             WHERE order_id = ? AND database_id = ? AND needs_review = 1
             AND reviewed_at IS NULL AND is_deleted = 0`,
-            [user_id, reviewNow(), order_id, database_id],
+            [user_id, nowBeirut(), order_id, database_id],
         );
         const row = await SellOrders.getReviewRow(order_id, database_id);
         if (!row) return null;

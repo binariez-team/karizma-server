@@ -670,7 +670,7 @@ FROM (SELECT it.transaction_id, it.transaction_datetime, it.database_id, it.tran
       WHERE it.product_id_fk = ? AND it.database_id IN (?) AND it.is_deleted = 0) l
 LEFT JOIN sales_orders so ON l.transaction_type = 'SALE' AND so.order_id = l.order_id_fk
 LEFT JOIN accounts ca ON ca.account_id = so.customer_id
-LEFT JOIN deliver_orders d ON l.transaction_type = 'DELIVER' AND d.order_id = l.order_id_fk
+LEFT JOIN deliver_orders d ON l.transaction_type IN ('DELIVER', 'REVERSEDELIVER') AND d.order_id = l.order_id_fk
 LEFT JOIN user_database uf ON uf.database_id = d.admin_id_fk
 LEFT JOIN user_database ut ON ut.database_id = d.database_id
 LEFT JOIN dispose_products dp ON l.transaction_type = 'DISPOSE' AND dp.dispose_id = l.order_id_fk
@@ -744,6 +744,9 @@ function ledgerRow(r, { admin, restricted, deleted }) {
                     : "deleted purchase";
             break;
         case "DELIVER":
+        case "REVERSEDELIVER":
+            // REVERSEDELIVER: a deleted pending delivery's sender rows cancelled at the
+            // dispatch time (DeliverModel.delete), linked to that delivery
             if (r.deliver_id !== null && r.deliver_id !== undefined) {
                 docNo = r.deliver_no ?? null;
                 counterparty = `${shopNameOf(r.from_name, r.from_database_id)} → ${shopNameOf(r.to_name, r.to_database_id)}`;
@@ -755,8 +758,8 @@ function ledgerRow(r, { admin, restricted, deleted }) {
             docNo = r.dispose_no ?? null;
             break;
         default:
-            // RETURN, REVERSERETURN, REVERSEDISPOSE (REVERSEDELIVER: in the enum, no
-            // writer today): no document, no notes (D3);
+            // RETURN, REVERSERETURN, REVERSEDISPOSE: no document (D3); a return's own
+            // rows carry its RET number in their notes;
             // ADD, REMOVE: the user's text; REVALUE: the cost change as text
             break;
     }

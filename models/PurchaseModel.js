@@ -1,7 +1,9 @@
 const pool = require("../config/database");
 const Accounts = require("./AccountsModel");
 const Product = require("./AdminStockModel");
-const moment = require("moment-timezone");
+const { nowBeirut, resolveNewDatetime } = require("../utils/beirutTime");
+
+const blank = (value) => value === undefined || value === null || value === "";
 
 class PurchaseOrders {
     // add order
@@ -12,10 +14,18 @@ class PurchaseOrders {
 
             const database_id = user.database_id;
 
-            moment.tz.setDefault("Asia/Beirut");
-            order.order_datetime = moment(order.order_datetime).format(
-                `YYYY-MM-DD HH:mm:ss`
-            );
+            // One Beirut stamp for the purchase, its vouchers, its SUPPLY rows and its
+            // payment (utils/beirutTime.js; date audit D-01). The supply screen sends no
+            // date, so this is now; a date it might send is kept with its time, but
+            // never in the future (purchases have no back-dating window).
+            const now = nowBeirut();
+            const sentDatetime = order.order_datetime;
+            order.order_datetime = resolveNewDatetime(sentDatetime, {
+                field: "order_datetime",
+                now,
+                withTime: true,
+                window: false,
+            });
 
             let journal_voucher;
             //insert transactions to new journal_items approch
@@ -156,7 +166,8 @@ class PurchaseOrders {
                     ]
                 );
 
-                // insert a transaction record
+                // insert a transaction record, at the purchase's own time (it used to
+                // take MySQL's clock: UTC on production, 2–3 h before the invoice)
                 await connection.query(
                     `INSERT INTO inventory_transactions SET ?`,
                     {
@@ -166,14 +177,24 @@ class PurchaseOrders {
                         order_id_fk: order_id,
                         transaction_notes: invoice_number,
                         database_id: database_id,
+                        transaction_datetime: order.order_datetime,
                     }
                 );
             }
 
             if (payment) {
-                payment.payment_date = moment(payment.payment_date).format(
-                    `YYYY-MM-DD HH:mm:ss`
-                );
+                // The payment made with the purchase carries the purchase's time (the
+                // screen copies the purchase date into payment_date). Only a different
+                // date is read on its own, as a supplier payment (back-dating window).
+                payment.payment_date =
+                    blank(payment.payment_date) ||
+                    payment.payment_date === sentDatetime
+                        ? order.order_datetime
+                        : resolveNewDatetime(payment.payment_date, {
+                              field: "payment_date",
+                              now,
+                              withTime: true,
+                          });
 
                 let [[{ number }]] = await connection.query(
                     `SELECT IFNULL(MAX(CAST(SUBSTRING(journal_number , 4) AS UNSIGNED)), 1000) + 1 AS number FROM journal_vouchers jv where journal_number like 'REC%'`
@@ -468,6 +489,10 @@ class PurchaseOrders {
             // No `is_deleted = 0` on the SUPPLY side — it has to match the INSERT ... SELECT below
             // exactly, so the quantity whose value is removed is the quantity actually reversed.
             // If that filter is ever added, add it to both statements in the same commit.
+            //
+            // REVERSEDELIVER counts as a cost event: deleting a pending delivery puts its
+            // value back into the sender's average (DeliverModel.delete) and, since the
+            // date audit's D-05 fix, leaves that row instead of erasing the DELIVER rows.
             const [reversalLines] = await connection.query(
                 `SELECT
 					T.product_id_fk AS product_id,
@@ -477,7 +502,7 @@ class PurchaseOrders {
 					(SELECT MAX(L.transaction_id) FROM inventory_transactions L
 						WHERE L.product_id_fk = T.product_id_fk
 							AND L.database_id = T.database_id
-							AND L.transaction_type IN ('SUPPLY', 'DELIVER', 'DELETE')) AS last_cost_txn,
+							AND L.transaction_type IN ('SUPPLY', 'DELIVER', 'REVERSEDELIVER', 'DELETE')) AS last_cost_txn,
 					MAX(I.line_qty) AS line_qty,
 					MAX(I.line_value) AS line_value
 				FROM inventory_transactions T
@@ -650,9 +675,13 @@ class PurchaseOrders {
             //     can disagree for a fractional supply.
             // Reading and writing the same table is fine here: the SELECT matches only
             // 'SUPPLY' rows and we insert 'DELETE' rows.
+            //
+            // Dated at the purchase's own time, like a deleted sale or return (owner
+            // decision Q6, "it never happened"): the voucher below is removed from that
+            // day, so the stock leaves on it too, never on MySQL's clock.
             await connection.query(
-                `INSERT INTO inventory_transactions (product_id_fk, database_id, transaction_type, quantity, order_id_fk, transaction_notes) SELECT product_id_fk, database_id, 'DELETE', -quantity, order_id_fk, ? FROM inventory_transactions WHERE order_id_fk = ? AND transaction_type = 'SUPPLY' AND database_id = ?`,
-                [orderCheck.invoice_number, order_id, database_id]
+                `INSERT INTO inventory_transactions (product_id_fk, database_id, transaction_type, quantity, order_id_fk, transaction_notes, transaction_datetime) SELECT product_id_fk, database_id, 'DELETE', -quantity, order_id_fk, ?, ? FROM inventory_transactions WHERE order_id_fk = ? AND transaction_type = 'SUPPLY' AND database_id = ?`,
+                [orderCheck.invoice_number, orderCheck.order_datetime, order_id, database_id]
             );
 
             //delete voucher and items

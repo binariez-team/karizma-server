@@ -1,4 +1,5 @@
 const UserProduct = require("../models/UserStockModel");
+const { handleDateError } = require("../utils/beirutTime");
 
 exports.getAllProducts = async (req, res, next) => {
     try {
@@ -61,29 +62,19 @@ exports.disposeProducts = async (req, res, next) => {
         const result = await UserProduct.dispose(database_id, info, products);
         res.status(204).json(result);
     } catch (err) {
-        next(err);
+        // a date that is not a real one, or in the future: 400 { code, message, field }
+        handleDateError(err, res, next);
     }
 };
 
-exports.deleteDispose = async (req, res, next) => {
-    try {
-        const { database_id } = req.user;
-        const dispose_id = req.params.id;
-        await UserProduct.deleteDispose(database_id, dispose_id);
-        res.status(204).json();
-    } catch (err) {
-        next(err);
-    }
-};
-
-exports.updateDispose = async (req, res, next) => {
-    try {
-        const { database_id } = req.user;
-        const info = req.body.info;
-        const products = req.body.products;
-        await UserProduct.updateDispose(database_id, info, products);
-        res.status(204).json();
-    } catch (err) {
-        next(err);
-    }
+// PUT /user-stock/dispose and DELETE /user-stock/dispose/:id are retired (date audit
+// D-24): the edit wrote an unlinked REVERSEDISPOSE row at MySQL's clock and the delete
+// left it behind, inflating stock. No current screen calls them; History → Dispose
+// edits and deletes through /dispose/:id. An old build gets this answer, nothing is
+// written.
+exports.disposeRetired = (req, res) => {
+    res.status(410).json({
+        message:
+            "This screen is out of date. Edit or delete disposals from History → Dispose.",
+    });
 };

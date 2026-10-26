@@ -5,6 +5,7 @@ const { ReportError, sendReportError, badRequest } = require("../models/reports-
 const { toCents, toMoney } = require("../models/reports-v2/money");
 const { nowString, bounds } = require("../models/reports-v2/dates");
 const validate = require("../models/reports-v2/validate");
+const { handleDateError } = require("../utils/beirutTime");
 // the Expense labels check (the same list and folding): a legacy note becomes a description
 const { reservedLabelOf } = require("./Expense.controller");
 
@@ -83,7 +84,8 @@ exports.getCashTransactions = async (req, res, next) => {
         );
         res.status(200).send(results);
     } catch (error) {
-        next(error);
+        // a malformed start / end: 400 { code: "BAD_DATE", message, field }
+        handleDateError(error, res, next);
     }
 };
 

@@ -1,6 +1,6 @@
 const pool = require("../config/database");
-const moment = require("moment-timezone");
 const { ACTOR_COLUMNS, actorJoins } = require("./OrderActors");
+const { bounds, nowBeirut, parseClientDate } = require("../utils/beirutTime");
 
 // Saved quotations: a priced offer to a customer, kept so it can be printed, sent,
 // edited and later turned into a real invoice from the sell screen.
@@ -54,6 +54,22 @@ const { ACTOR_COLUMNS, actorJoins } = require("./OrderActors");
 //   error, and create() retries with the next number.
 // - No FK to users/customers/products/sales_orders (soft-deleted rows; old documents
 //   must keep naming them). Only the lines hang off their quotation.
+//
+// Migration (date audit 2026-10-25, Q13 — run manually, before deploying the server
+// that writes it):
+// ALTER TABLE quotations
+//     ADD COLUMN priced_at DATETIME NULL DEFAULT NULL AFTER quotation_datetime;
+// - Until it has run, the server checks for the column (hasPricedAt, like
+//   money_transfers.confirmed_at in TransferModel): reads give quotation_datetime as
+//   priced_at and saves leave the column out, so quotations keep working if the server
+//   goes out first. The ALTER is picked up on the next request, with no restart.
+// - quotation_datetime stays the moment the quotation was saved (an edit keeps it);
+//   priced_at is when its prices were last set: on save, then on every edit (an edit
+//   re-prices every line). Beirut wall clock written from Node, never a column default.
+// - NULL on quotations saved before the column existed: read as quotation_datetime
+//   (COALESCE in headerSelect), so no backfill is needed.
+// - Every date here comes from utils/beirutTime: one stamp per request (the
+//   controller's requestNow), and a converted quotation takes its invoice's datetime.
 
 const PRICE_TYPES = new Set([
     "latest",
@@ -98,12 +114,15 @@ const toPriceType = (v) => {
     return typeof v === "string" && PRICE_TYPES.has(v) ? v : undefined;
 };
 
-// 'YYYY-MM-DD', null when not given, undefined when given but unreadable
+// 'YYYY-MM-DD' (the Beirut day of an ISO instant), null when not given, undefined when
+// given but unreadable
 const toDate = (v) => {
     if (v === undefined || v === null || v === "") return null;
-    if (typeof v !== "string") return undefined;
-    const m = moment(v, moment.ISO_8601);
-    return m.isValid() ? m.format("YYYY-MM-DD") : undefined;
+    try {
+        return parseClientDate(v).day;
+    } catch {
+        return undefined;
+    }
 };
 
 class QuotationError extends Error {
@@ -220,9 +239,36 @@ const parseSearch = (body) => {
     return { number, customer_id, start_date, end_date, status };
 };
 
+// Whether quotations.priced_at exists yet (the Q13 migration above). Only "it exists"
+// is cached; a missing column is checked again on the next call.
+let pricedAtExists = false;
+const hasPricedAt = async (runner = pool) => {
+    if (pricedAtExists) return true;
+    try {
+        const [rows] = await runner.query(
+            `SELECT 1 FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'quotations'
+            AND COLUMN_NAME = 'priced_at'`,
+        );
+        pricedAtExists = rows.length > 0;
+    } catch (error) {
+        console.error("priced_at column check failed:", error.message);
+    }
+    return pricedAtExists;
+};
+
+// priced_at / priced_date of a header: NULL (a quotation saved before the column
+// existed) and a missing column both read as quotation_datetime
+const PRICED = {
+    column: `COALESCE(Q.priced_at, Q.quotation_datetime) AS priced_at,
+        DATE(COALESCE(Q.priced_at, Q.quotation_datetime)) AS priced_date,`,
+    missing: `Q.quotation_datetime AS priced_at,
+        DATE(Q.quotation_datetime) AS priced_date,`,
+};
+
 // One header row — the same shape for the list, the single read, and the
 // create/edit responses. converted_invoice_* come from the linked sale.
-const HEADER_SELECT = `SELECT
+const headerSelect = (priced) => `SELECT
         Q.quotation_id,
         Q.quotation_number,
         Q.customer_id,
@@ -231,6 +277,7 @@ const HEADER_SELECT = `SELECT
         A.address AS customer_address,
         Q.quotation_datetime,
         DATE(Q.quotation_datetime) AS quotation_date,
+        ${priced ? PRICED.column : PRICED.missing}
         Q.price_type,
         Q.total_amount,
         (SELECT COALESCE(SUM(QI.quantity), 0) FROM quotation_items QI
@@ -314,15 +361,14 @@ const abortsTransaction = (error) =>
     error?.code === "ER_LOCK_DEADLOCK" ||
     error?.code === "ER_LOCK_WAIT_TIMEOUT";
 
-const now = () => moment().tz("Asia/Beirut").format("YYYY-MM-DD HH:mm:ss");
-
 class Quotation {
     /**
      * Save a quotation. `data` is parseQuotation()'s result; `user_id` the caller
-     * (token) recorded as the preparer. Dated now (Beirut, like sales), numbered
-     * QUO#### with MAX()+1 like every other document. Returns the new id.
+     * (token) recorded as the preparer. Dated and priced `now` (the request's Beirut
+     * stamp, like sales), numbered QUO#### with MAX()+1 like every other document.
+     * Returns the new id.
      */
-    static async create(database_id, user_id, data) {
+    static async create(database_id, user_id, data, now = nowBeirut()) {
         for (let attempt = 1; ; attempt++) {
             const connection = await pool.getConnection();
             try {
@@ -335,18 +381,32 @@ class Quotation {
                 );
                 const quotation_number = `QUO${number.toString().padStart(4, "0")}`;
 
-                const [result] = await connection.query(
-                    `INSERT INTO quotations (quotation_number, database_id, customer_id, quotation_datetime, price_type, total_amount, status, created_by_user_id, updated_by_user_id) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, NULL)`,
-                    [
-                        quotation_number,
-                        database_id,
-                        data.customer_id,
-                        now(),
-                        data.price_type,
-                        fromCents(data.total_cents),
-                        user_id,
-                    ],
-                );
+                const [result] = (await hasPricedAt(connection))
+                    ? await connection.query(
+                          `INSERT INTO quotations (quotation_number, database_id, customer_id, quotation_datetime, priced_at, price_type, total_amount, status, created_by_user_id, updated_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, NULL)`,
+                          [
+                              quotation_number,
+                              database_id,
+                              data.customer_id,
+                              now,
+                              now,
+                              data.price_type,
+                              fromCents(data.total_cents),
+                              user_id,
+                          ],
+                      )
+                    : await connection.query(
+                          `INSERT INTO quotations (quotation_number, database_id, customer_id, quotation_datetime, price_type, total_amount, status, created_by_user_id, updated_by_user_id) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, NULL)`,
+                          [
+                              quotation_number,
+                              database_id,
+                              data.customer_id,
+                              now,
+                              data.price_type,
+                              fromCents(data.total_cents),
+                              user_id,
+                          ],
+                      );
                 await insertLines(connection, result.insertId, data.lines);
 
                 await connection.commit();
@@ -370,7 +430,7 @@ class Quotation {
 
     /** List (headers only — lines via getItems), newest first. */
     static async search(database_id, criteria) {
-        let sql = `${HEADER_SELECT}
+        let sql = `${headerSelect(await hasPricedAt())}
             WHERE Q.is_deleted = 0 AND Q.database_id = ?`;
         const params = [database_id];
         if (criteria.number) {
@@ -381,13 +441,14 @@ class Quotation {
             sql += ` AND Q.customer_id = ?`;
             params.push(criteria.customer_id);
         }
+        // inclusive days as half-open wall-clock bounds (the index can serve them)
         if (criteria.start_date) {
-            sql += ` AND DATE(Q.quotation_datetime) >= ?`;
-            params.push(criteria.start_date);
+            sql += ` AND Q.quotation_datetime >= ?`;
+            params.push(bounds(criteria.start_date, criteria.start_date).lo);
         }
         if (criteria.end_date) {
-            sql += ` AND DATE(Q.quotation_datetime) <= ?`;
-            params.push(criteria.end_date);
+            sql += ` AND Q.quotation_datetime < ?`;
+            params.push(bounds(criteria.end_date, criteria.end_date).hi);
         }
         if (criteria.status) {
             sql += ` AND Q.status = ?`;
@@ -402,7 +463,7 @@ class Quotation {
     /** One header, or null when it is not this tenant's or is deleted. */
     static async getById(quotation_id, database_id) {
         const [[row]] = await pool.query(
-            `${HEADER_SELECT}
+            `${headerSelect(await hasPricedAt())}
             WHERE Q.quotation_id = ? AND Q.database_id = ? AND Q.is_deleted = 0`,
             [quotation_id, database_id],
         );
@@ -454,11 +515,12 @@ class Quotation {
 
     /**
      * Replace the customer, price type and lines of an open quotation; the caller is
-     * recorded as the last editor. Number, date, preparer and status are kept. A
-     * converted quotation is refused (409): it already matches an invoice, and the
-     * invoice — not the quotation — is what gets edited from then on.
+     * recorded as the last editor and `now` (the request's Beirut stamp) as the time
+     * it was priced (Q13). Number, date, preparer and status are kept. A converted
+     * quotation is refused (409): it already matches an invoice, and the invoice —
+     * not the quotation — is what gets edited from then on.
      */
-    static async update(quotation_id, database_id, user_id, data) {
+    static async update(quotation_id, database_id, user_id, data, now = nowBeirut()) {
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
@@ -486,18 +548,34 @@ class Quotation {
                 [quotation_id],
             );
             await insertLines(connection, quotation_id, data.lines);
-            await connection.query(
-                `UPDATE quotations SET customer_id = ?, price_type = ?, total_amount = ?, updated_by_user_id = ?
-                WHERE quotation_id = ? AND database_id = ?`,
-                [
-                    data.customer_id,
-                    data.price_type,
-                    fromCents(data.total_cents),
-                    user_id,
-                    quotation_id,
-                    database_id,
-                ],
-            );
+            if (await hasPricedAt(connection)) {
+                await connection.query(
+                    `UPDATE quotations SET customer_id = ?, price_type = ?, total_amount = ?, updated_by_user_id = ?, priced_at = ?
+                    WHERE quotation_id = ? AND database_id = ?`,
+                    [
+                        data.customer_id,
+                        data.price_type,
+                        fromCents(data.total_cents),
+                        user_id,
+                        now,
+                        quotation_id,
+                        database_id,
+                    ],
+                );
+            } else {
+                await connection.query(
+                    `UPDATE quotations SET customer_id = ?, price_type = ?, total_amount = ?, updated_by_user_id = ?
+                    WHERE quotation_id = ? AND database_id = ?`,
+                    [
+                        data.customer_id,
+                        data.price_type,
+                        fromCents(data.total_cents),
+                        user_id,
+                        quotation_id,
+                        database_id,
+                    ],
+                );
+            }
 
             await connection.commit();
         } catch (error) {
@@ -528,15 +606,24 @@ class Quotation {
      * exception is an error that may have rolled back the whole transaction (or
      * lost the connection) — continuing would commit half a sale, so it is rethrown.
      *
+     * `at`: the invoice's datetime (the sale is dated now, Q1), so the quotation is
+     * converted at the very moment of its invoice.
+     *
      * Returns true when the quotation was marked converted.
      */
-    static async markConverted(connection, quotation_id, order_id, database_id) {
+    static async markConverted(
+        connection,
+        quotation_id,
+        order_id,
+        database_id,
+        at = nowBeirut(),
+    ) {
         if (!isId(quotation_id)) return false;
         try {
             const [result] = await connection.query(
                 `UPDATE quotations SET status = 'converted', converted_order_id = ?, converted_at = ?
                 WHERE quotation_id = ? AND database_id = ? AND is_deleted = 0 AND status = 'open'`,
-                [order_id, now(), Number(quotation_id), database_id],
+                [order_id, at, Number(quotation_id), database_id],
             );
             return result.affectedRows === 1;
         } catch (error) {

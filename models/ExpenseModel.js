@@ -1,6 +1,6 @@
 const pool = require("../config/database");
 const Accounts = require("../models/AccountsModel");
-const moment = require("moment-timezone");
+const { resolveEditedDatetime } = require("../utils/beirutTime");
 
 class Expense {
     // The accounts an expense can be paid from: the expense dialog's "Source" options
@@ -16,7 +16,7 @@ class Expense {
     // deleted or non-expense voucher.
     static async lockExpenseVoucher(connection, database_id, journal_id) {
         const [[voucher]] = await connection.query(
-            `SELECT journal_id FROM journal_vouchers
+            `SELECT journal_id, journal_date FROM journal_vouchers
             WHERE journal_id = ? AND database_id = ? AND is_deleted = 0
               AND journal_number LIKE 'EXP%'
             FOR UPDATE`,
@@ -96,15 +96,12 @@ class Expense {
     }
 
     // create expense
+    // paymentData.journal_date is the stored datetime the controller resolved (date
+    // audit D-03, Q3/Q4): the voucher and both lines take it.
     static async createExpense(database_id, paymentData) {
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
-
-            moment.tz.setDefault("Asia/Beirut");
-            paymentData.payment_date = moment(paymentData.payment_date).format(
-                `YYYY-MM-DD HH:mm:ss`,
-            );
 
             let [[{ number }]] = await connection.query(
                 `SELECT IFNULL(MAX(CAST(SUBSTRING(journal_number , 4) AS UNSIGNED)), 1000) + 1 AS number FROM journal_vouchers jv where journal_number like 'EXP%'`,
@@ -116,7 +113,7 @@ class Expense {
             let query = `INSERT INTO journal_vouchers (journal_number, journal_date, journal_description, journal_notes, total_value, database_id) VALUES (?, ?, ?, ?, ?, ?)`;
             const [journal_voucher] = await connection.query(query, [
                 payment_number,
-                paymentData.payment_date,
+                paymentData.journal_date,
                 paymentData.journal_description,
                 paymentData.money_account,
                 paymentData.total_value,
@@ -130,7 +127,7 @@ class Expense {
             const cashAccount = {
                 database_id: database_id,
                 journal_id_fk: journal_voucher.insertId,
-                journal_date: paymentData.payment_date,
+                journal_date: paymentData.journal_date,
                 account_id_fk: moneyAccount.id,
                 reference_number: paymentData.reference_number,
                 credit: paymentData.total_value,
@@ -145,7 +142,7 @@ class Expense {
             const secondItem = {
                 database_id: database_id,
                 journal_id_fk: journal_voucher.insertId,
-                journal_date: paymentData.payment_date,
+                journal_date: paymentData.journal_date,
                 account_id_fk: _6112.id,
                 reference_number: paymentData.reference_number,
                 debit: paymentData.total_value,
@@ -166,8 +163,16 @@ class Expense {
 
     // update expense
     // Returns false (nothing written) when journal_id is not one of this tenant's live
-    // expenses.
-    static async updateExpense(database_id, journal_id, paymentData) {
+    // expenses. The dialog's date as sent (`value`, in body field `field`) and the
+    // request's stamp (`now`): the voucher and both lines keep their stored date while it
+    // is left alone, else all three move to the edited one (date audit D-03, Q5). A
+    // refused date throws a DateError.
+    static async updateExpense(
+        database_id,
+        journal_id,
+        paymentData,
+        { field = "journal_date", value, now } = {},
+    ) {
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
@@ -182,15 +187,16 @@ class Expense {
                 return false;
             }
 
-            moment.tz.setDefault("Asia/Beirut");
-            // paymentData.payment_date = moment(paymentData.payment_date).format(
-            // 	`YYYY-MM-DD HH:mm:ss`
-            // );
+            const journal_date = resolveEditedDatetime(
+                value,
+                voucher.journal_date,
+                { field, withTime: true, now },
+            );
 
             // update journal vouchers and journal items
-            let query = `UPDATE journal_vouchers SET journal_description = ?, journal_notes = ?, total_value = ? WHERE journal_id = ? AND database_id = ?`;
+            let query = `UPDATE journal_vouchers SET journal_date = ?, journal_description = ?, journal_notes = ?, total_value = ? WHERE journal_id = ? AND database_id = ?`;
             await connection.query(query, [
-                // paymentData.payment_date,
+                journal_date,
                 paymentData.journal_description,
                 paymentData.money_account,
                 paymentData.total_value,
@@ -225,9 +231,10 @@ class Expense {
                 await connection.query(
                     `UPDATE journal_items ji
                     INNER JOIN journal_vouchers jv ON jv.journal_id = ji.journal_id_fk
-                    SET ji.credit = ?, ji.account_id_fk = ?
+                    SET ji.journal_date = ?, ji.credit = ?, ji.account_id_fk = ?
                     WHERE ji.journal_item_id IN (?) AND ji.journal_id_fk = ? AND jv.database_id = ?`,
                     [
+                        journal_date,
                         paymentData.total_value,
                         moneyAccount.id,
                         moneyItemIds,
@@ -241,9 +248,10 @@ class Expense {
                 await connection.query(
                     `UPDATE journal_items ji
                     INNER JOIN journal_vouchers jv ON jv.journal_id = ji.journal_id_fk
-                    SET ji.debit = ?
+                    SET ji.journal_date = ?, ji.debit = ?
                     WHERE ji.journal_item_id IN (?) AND ji.journal_id_fk = ? AND jv.database_id = ?`,
                     [
+                        journal_date,
                         paymentData.total_value,
                         expenseItemIds,
                         voucher.journal_id,

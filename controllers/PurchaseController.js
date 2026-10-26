@@ -1,4 +1,5 @@
 const PurchaseOrders = require("../models/PurchaseModel");
+const { handleDateError } = require("../utils/beirutTime");
 
 // add order
 exports.addOrder = async (req, res, next) => {
@@ -20,7 +21,8 @@ exports.addOrder = async (req, res, next) => {
         const new_order = await PurchaseOrders.getAddedOrderById(result.order);
         res.status(201).json(new_order);
     } catch (error) {
-        next(error);
+        // a date that is not a real one, or in the future: 400 { code, message, field }
+        handleDateError(error, res, next);
     }
 };
 

@@ -1,6 +1,6 @@
 const pool = require("../config/database");
 const Accounts = require("./AccountsModel");
-const moment = require("moment-timezone");
+const { resolveEditedDatetime } = require("../utils/beirutTime");
 
 class Payment {
     // journal_description of the vouchers this model creates and may edit/delete
@@ -36,7 +36,7 @@ class Payment {
         descriptions,
     ) {
         const [[voucher]] = await connection.query(
-            `SELECT journal_id, journal_description, journal_number FROM journal_vouchers
+            `SELECT journal_id, journal_description, journal_number, journal_date FROM journal_vouchers
             WHERE journal_id = ? AND database_id = ? AND is_deleted = 0
               AND journal_description IN (?)
             FOR UPDATE`,
@@ -54,6 +54,8 @@ class Payment {
     }
 
     // create payment
+    // paymentData.payment_date is the stored datetime the controller resolved (date
+    // audit Q3/Q4: the dialog's date and time, or now).
     static async addCustomerPayment(database_id, paymentData) {
         const connection = await pool.getConnection();
         try {
@@ -71,11 +73,6 @@ class Payment {
                 await connection.rollback();
                 return null;
             }
-
-            moment.tz.setDefault("Asia/Beirut");
-            paymentData.payment_date = moment(paymentData.payment_date).format(
-                `YYYY-MM-DD ${moment().format("HH:mm:ss")}`,
-            );
 
             let [[{ number }]] = await connection.query(
                 `SELECT IFNULL(MAX(CAST(SUBSTRING(journal_number , 4) AS UNSIGNED)), 1000) + 1 AS number FROM journal_vouchers jv where journal_number like 'PAY%'`,
@@ -144,8 +141,10 @@ class Payment {
 
     // edit payment
     // Returns false (nothing written) when journal_id is not one of this tenant's
-    // live customer payments.
-    static async editCustomerPayment(database_id, paymentData) {
+    // live customer payments. The voucher and both lines get one date (date audit D-04,
+    // Q5): the stored one while the dialog's date and time are left alone, else the
+    // edited one; `now` is the request's stamp. A refused date throws a DateError.
+    static async editCustomerPayment(database_id, paymentData, now) {
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
@@ -162,14 +161,16 @@ class Payment {
             }
             const { journal_id } = voucher;
 
-            moment.tz.setDefault("Asia/Beirut");
-            paymentData.payment_date = moment(paymentData.payment_date).format(
-                `YYYY-MM-DD ${moment().format("HH:mm:ss")}`,
+            paymentData.payment_date = resolveEditedDatetime(
+                paymentData.payment_date,
+                voucher.journal_date,
+                { field: "payment_date", withTime: true, now },
             );
 
             //insert to vouchers and journal_items
-            let query = `UPDATE journal_vouchers SET total_value = ?, journal_notes = ? WHERE journal_id = ? and database_id = ?`;
+            let query = `UPDATE journal_vouchers SET journal_date = ?, total_value = ?, journal_notes = ? WHERE journal_id = ? and database_id = ?`;
             await connection.query(query, [
+                paymentData.payment_date,
                 paymentData.amount,
                 paymentData.money_account,
                 journal_id,
@@ -303,6 +304,7 @@ class Payment {
     }
 
     // Returns false (nothing written) when account_id is not a live supplier.
+    // paymentData.payment_date is the stored datetime the controller resolved.
     static async addSupplierPayment(database_id, paymentData) {
         const connection = await pool.getConnection();
         try {
@@ -320,11 +322,6 @@ class Payment {
                 await connection.rollback();
                 return false;
             }
-
-            moment.tz.setDefault("Asia/Beirut");
-            paymentData.payment_date = moment(paymentData.payment_date).format(
-                `YYYY-MM-DD HH:mm:ss`,
-            );
 
             let [[{ number }]] = await connection.query(
                 `SELECT IFNULL(MAX(CAST(SUBSTRING(journal_number , 4) AS UNSIGNED)), 1000) + 1 AS number FROM journal_vouchers jv where journal_number like 'REC%'`,
@@ -387,8 +384,9 @@ class Payment {
 
     // edit payment
     // Returns false (nothing written) when journal_id is not one of this tenant's
-    // live supplier payments.
-    static async editSupplierPayment(database_id, paymentData) {
+    // live supplier payments. One date for the voucher and both lines, as for customer
+    // payments (D-04, Q5).
+    static async editSupplierPayment(database_id, paymentData, now) {
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
@@ -405,14 +403,16 @@ class Payment {
             }
             const { journal_id } = voucher;
 
-            moment.tz.setDefault("Asia/Beirut");
-            paymentData.payment_date = moment(paymentData.payment_date).format(
-                `YYYY-MM-DD HH:mm:ss`,
+            paymentData.payment_date = resolveEditedDatetime(
+                paymentData.payment_date,
+                voucher.journal_date,
+                { field: "payment_date", withTime: true, now },
             );
 
             //insert to vouchers and journal_items
-            let query = `UPDATE journal_vouchers SET total_value = ? WHERE journal_id = ? AND database_id = ?`;
+            let query = `UPDATE journal_vouchers SET journal_date = ?, total_value = ? WHERE journal_id = ? AND database_id = ?`;
             const [journal_voucher] = await connection.query(query, [
+                paymentData.payment_date,
                 paymentData.amount,
                 journal_id,
                 database_id,

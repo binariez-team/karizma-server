@@ -1,5 +1,9 @@
-const moment = require("moment-timezone");
 const Expense = require("../models/ExpenseModel");
+const {
+    requestNow,
+    resolveNewDatetime,
+    handleDateError,
+} = require("../utils/beirutTime");
 
 // One answer for a missing id, another tenant's voucher, a deleted one or a voucher
 // that is not an expense (invoice, payment, transfer, manual debt correction...), so
@@ -113,7 +117,7 @@ exports.reservedLabelOf = reservedLabelOf;
 
 // Normalizes the expense body in place; returns an error message, or null when it
 // is valid.
-const checkExpenseBody = (data, { create }) => {
+const checkExpenseBody = (data) => {
     if (typeof data.journal_description !== "string") {
         return "Invalid description";
     }
@@ -157,19 +161,16 @@ const checkExpenseBody = (data, { create }) => {
         return "Invalid reference number";
     }
 
-    // Only create reads payment_date; the dialog does not send it, which means "now".
-    if (create) {
-        if (data.payment_date == null) {
-            data.payment_date = undefined;
-        } else if (
-            !isScalar(data.payment_date) ||
-            !moment(data.payment_date).isValid()
-        ) {
-            return "Invalid date";
-        }
-    }
     return null;
 };
+
+// The dialog's "Payment Date" (date and time) is the form field journal_date; builds
+// before 2026-05-31 sent it as payment_date, which is still read when journal_date is
+// absent (date audit D-03). Returns [field, value]: the field names a refused date.
+const expenseDateOf = (data) =>
+    data.journal_date != null
+        ? ["journal_date", data.journal_date]
+        : ["payment_date", data.payment_date];
 
 exports.getExpenseDetails = async (req, res, next) => {
     try {
@@ -205,14 +206,22 @@ exports.createExpense = async (req, res, next) => {
     try {
         const { database_id } = req.user;
         const data = req.body;
-        const invalid = checkExpenseBody(data, { create: true });
+        const invalid = checkExpenseBody(data);
         if (invalid) {
             return res.status(400).json({ message: invalid });
         }
+        // Q3/Q4: the picked date and time, from the first day of last month up to now;
+        // none sent means now
+        const [field, value] = expenseDateOf(data);
+        data.journal_date = resolveNewDatetime(value, {
+            field,
+            withTime: true,
+            now: requestNow(req),
+        });
         await Expense.createExpense(database_id, data);
         res.json({ message: "Expense created successfully" });
     } catch (err) {
-        next(err);
+        handleDateError(err, res, next);
     }
 };
 
@@ -226,7 +235,7 @@ exports.updateExpense = async (req, res, next) => {
             return res.status(404).json(EXPENSE_NOT_FOUND);
         }
         const data = req.body;
-        const invalid = checkExpenseBody(data, { create: false });
+        const invalid = checkExpenseBody(data);
         if (invalid) {
             return res.status(400).json({ message: invalid });
         }
@@ -238,17 +247,19 @@ exports.updateExpense = async (req, res, next) => {
                 .status(400)
                 .json({ message: "Expense id does not match the URL" });
         }
+        const [field, value] = expenseDateOf(data);
         const updated = await Expense.updateExpense(
             database_id,
             journal_id,
             data,
+            { field, value, now: requestNow(req) },
         );
         if (!updated) {
             return res.status(404).json(EXPENSE_NOT_FOUND);
         }
         res.json({ message: "Expense updated successfully" });
     } catch (err) {
-        next(err);
+        handleDateError(err, res, next);
     }
 };
 

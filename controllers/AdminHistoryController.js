@@ -1,6 +1,7 @@
 const AdminHistory = require("../models/AdminHistoryModel");
 const UserHistory = require("../models/UserHistoryModel");
 const { deliverCriteria } = require("./UserHistoryController");
+const { handleDateError } = require("../utils/beirutTime");
 
 exports.fetchDeliverHistory = async (req, res, next) => {
     try {
@@ -17,7 +18,8 @@ exports.fetchDeliverHistory = async (req, res, next) => {
         );
         res.status(200).send(invoices);
     } catch (error) {
-        next(error);
+        // a bad search date is a 400 naming its field (HistorySearch)
+        handleDateError(error, res, next);
     }
 };
 
@@ -31,7 +33,8 @@ exports.fetchMoneyTransferHistory = async (req, res, next) => {
         );
         res.status(200).send(invoices);
     } catch (error) {
-        next(error);
+        // a bad search date is a 400 naming its field (HistorySearch)
+        handleDateError(error, res, next);
     }
 };
 
@@ -42,7 +45,8 @@ exports.fetchPurchaseHistory = async (req, res, next) => {
         let supplies = await AdminHistory.fetchPurchaseHistory(criteria);
         res.status(200).send(supplies);
     } catch (error) {
-        next(error);
+        // a bad search date is a 400 naming its field (HistorySearch)
+        handleDateError(error, res, next);
     }
 };
 
@@ -86,6 +90,7 @@ exports.fetchSuppliersPaymentHistory = async (req, res, next) => {
         );
         res.status(200).send(payments);
     } catch (error) {
-        next(error);
+        // a bad search date is a 400 naming its field (HistorySearch)
+        handleDateError(error, res, next);
     }
 };

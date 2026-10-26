@@ -1,21 +1,26 @@
 const pool = require("../config/database");
-const moment = require("moment-timezone");
 const { ACTOR_COLUMNS, actorJoins } = require("./OrderActors");
+const { searchDay, dayRange, pageOf, pageResult } = require("./HistorySearch");
 
 class History {
-    // get product history
+    // get product history. The running balance and the list are ordered by time, then
+    // by transaction_id (D-22): rows of one second (a sale and its stock rows, the hour
+    // repeated when summer time ends) keep the order they were written in instead of an
+    // arbitrary one, so every balance is the one after that row. A REVERSEDELIVER row (a
+    // deleted pending delivery, cancelled at its dispatch time) names its delivery's shops
+    // as its DELIVER rows do.
     static async getProductHistoryById(product_id, database_id) {
         const query = `
         SELECT
             final.*,
             A.name AS account_name,
             CASE
-                WHEN final.transaction_type = 'DELIVER'
+                WHEN final.transaction_type IN ('DELIVER', 'REVERSEDELIVER')
                     THEN UDF.database_name
                 ELSE NULL
             END AS 'from',
             CASE
-                WHEN final.transaction_type = 'DELIVER'
+                WHEN final.transaction_type IN ('DELIVER', 'REVERSEDELIVER')
                     THEN UDT.database_name
                 ELSE NULL
             END AS 'to'
@@ -36,7 +41,7 @@ class History {
                     T.*,
                     SUM(T.quantity) OVER (
                         PARTITION BY T.product_id_fk
-                        ORDER BY T.transaction_datetime
+                        ORDER BY T.transaction_datetime, T.transaction_id
                         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                     ) AS balance
                 FROM inventory_transactions T
@@ -54,7 +59,7 @@ class History {
                 ON sub.transaction_type = 'SUPPLY'
             AND sub.order_id_fk = PO.order_id
             LEFT JOIN deliver_orders DO
-                ON sub.transaction_type = 'DELIVER'
+                ON sub.transaction_type IN ('DELIVER', 'REVERSEDELIVER')
             AND sub.order_id_fk = DO.order_id
         ) AS final
         LEFT JOIN accounts A
@@ -63,7 +68,7 @@ class History {
             ON final.from_database_id = UDF.database_id
         LEFT JOIN user_database UDT
             ON final.to_database_id = UDT.database_id
-        ORDER BY final.transaction_datetime DESC
+        ORDER BY final.transaction_datetime DESC, final.transaction_id DESC
         LIMIT 10000;
         `;
         let [rows] = await pool.query(query, [product_id, database_id]);
@@ -112,14 +117,13 @@ class History {
             sql += ` AND O.customer_id = ?`;
             params.push(criteria.customer_id);
         }
-        if (criteria.start_date) {
-            sql += ` AND DATE(order_datetime) >= ?`;
-            params.push(moment(criteria.start_date).format("yyyy-MM-DD"));
-        }
-        if (criteria.end_date) {
-            sql += ` AND DATE(order_datetime) <= ?`;
-            params.push(moment(criteria.end_date).format("yyyy-MM-DD"));
-        }
+        // From / To, both inclusive Beirut days (HistorySearch)
+        sql += dayRange(
+            "O.order_datetime",
+            searchDay(criteria.start_date, "start_date"),
+            searchDay(criteria.end_date, "end_date"),
+            params,
+        );
 
         sql += ` ORDER BY order_date DESC, O.invoice_number DESC`;
 
@@ -208,14 +212,12 @@ class History {
             sql += ` AND so.invoice_number LIKE ?`;
             params.push(`%${criteria.invoice_number}`);
         }
-        if (criteria.start_date) {
-            sql += ` AND DATE(order_datetime) >= ?`;
-            params.push(moment(criteria.start_date).format("yyyy-MM-DD"));
-        }
-        if (criteria.end_date) {
-            sql += ` AND DATE(order_datetime) <= ?`;
-            params.push(moment(criteria.end_date).format("yyyy-MM-DD"));
-        }
+        sql += dayRange(
+            "so.order_datetime",
+            searchDay(criteria.start_date, "start_date"),
+            searchDay(criteria.end_date, "end_date"),
+            params,
+        );
 
         sql += ` ORDER BY order_datetime DESC`;
         params.push(criteria.limit || 1000);
@@ -224,9 +226,33 @@ class History {
         return rows;
     }
 
-    //fetch payment history
+    //fetch payment history. Capped: the newest `limit` rows from `offset`, or
+    // { rows, total, limit, offset } when the screen sends paged: true (D-13,
+    // HistorySearch). journal_id / journal_item_id end the order so a page never
+    // repeats or skips a row (D-22).
     static async fetchPaymentHistory(database_id, criteria) {
-        let sql = `SELECT
+        const page = pageOf(criteria);
+        let from = `FROM journal_vouchers P
+			INNER JOIN journal_items I ON P.journal_id = I.journal_id_fk
+			INNER JOIN accounts A ON I.partner_id_fk = A.account_id
+			WHERE P.is_deleted = 0 AND P.database_id = ? AND journal_description = 'Payment Received'`;
+        const params = [database_id];
+        if (criteria.payment_number) {
+            from += ` AND P.journal_number LIKE ?`;
+            params.push(`%${criteria.payment_number}`);
+        }
+        if (criteria.partner_id) {
+            from += ` AND I.partner_id_fk = ?`;
+            params.push(criteria.partner_id);
+        }
+        from += dayRange(
+            "P.journal_date",
+            searchDay(criteria.start_date, "start_date"),
+            searchDay(criteria.end_date, "end_date"),
+            params,
+        );
+
+        const sql = `SELECT
 				A.name AS partner_name,
 				A.name AS customer_name,
 				A.phone AS partner_phone,
@@ -240,75 +266,63 @@ class History {
 				P.total_value as amount,
 				P.journal_date AS payment_date,
                 P.journal_notes AS money_account
-			FROM journal_vouchers P
-			INNER JOIN journal_items I ON P.journal_id = I.journal_id_fk
-			INNER JOIN accounts A ON I.partner_id_fk = A.account_id
-			WHERE P.is_deleted = 0 AND P.database_id = ? AND journal_description = 'Payment Received'`;
-        const params = [database_id];
-        if (criteria.payment_number) {
-            sql += ` AND P.journal_number LIKE ?`;
-            params.push(`%${criteria.payment_number}`);
-        }
-        if (criteria.partner_id) {
-            sql += ` AND I.partner_id_fk = ?`;
-            params.push(criteria.partner_id);
-        }
-        if (criteria.start_date) {
-            sql += ` AND DATE(P.journal_date) >= ?`;
-            params.push(moment(criteria.start_date).format("yyyy-MM-DD"));
-        }
-        if (criteria.end_date) {
-            sql += ` AND DATE(P.journal_date) <= ?`;
-            params.push(moment(criteria.end_date).format("yyyy-MM-DD"));
-        }
-
-        sql += ` ORDER BY payment_date DESC, P.journal_number DESC
+			${from}
+		ORDER BY payment_date DESC, P.journal_number DESC, P.journal_id DESC, I.journal_item_id DESC
 		LIMIT ? OFFSET ?`;
-        params.push(criteria.limit || 100);
-        params.push(criteria.offset || 0);
 
-        const [rows] = await pool.query(sql, params);
-        return rows;
+        const [rows] = await pool.query(sql, [...params, page.limit, page.offset]);
+        return pageResult(page, rows, async () => {
+            const [[{ total }]] = await pool.query(
+                `SELECT COUNT(*) AS total ${from}`,
+                params,
+            );
+            return total;
+        });
     }
 
-    //fetch return history — headers only; lines come from fetchReturnOrderItems
+    //fetch return history — headers only; lines come from fetchReturnOrderItems.
+    // Capped and paged like fetchPaymentHistory.
     static async fetchReturnHistory(database_id, criteria) {
-        let sql = `SELECT
+        const page = pageOf(criteria);
+        let from = `FROM return_orders RO
+            INNER JOIN accounts  A ON RO.customer_id = A.account_id
+            ${actorJoins("RO")}
+            WHERE RO.is_deleted = 0 AND A.database_id = ? `;
+        const params = [database_id];
+        if (criteria.invoice_number) {
+            from += ` AND RO.invoice_number = ?`;
+            params.push(criteria.invoice_number);
+        }
+        if (criteria.customer_id) {
+            from += ` AND RO.customer_id = ?`;
+            params.push(criteria.customer_id);
+        }
+        from += dayRange(
+            "RO.order_datetime",
+            searchDay(criteria.start_date, "start_date"),
+            searchDay(criteria.end_date, "end_date"),
+            params,
+        );
+
+        const sql = `SELECT
                 A.name AS customer_name,
                 A.phone AS customer_phone,
                 A.address AS customer_address,
                 RO.*,
                 DATE(RO.order_datetime) AS order_date,
                 ${ACTOR_COLUMNS}
-            FROM return_orders RO
-            INNER JOIN accounts  A ON RO.customer_id = A.account_id
-            ${actorJoins("RO")}
-            WHERE RO.is_deleted = 0 AND A.database_id = ? `;
-        const params = [database_id];
-        if (criteria.invoice_number) {
-            sql += ` AND RO.invoice_number = ?`;
-            params.push(criteria.invoice_number);
-        }
-        if (criteria.customer_id) {
-            sql += ` AND RO.customer_id = ?`;
-            params.push(criteria.customer_id);
-        }
-        if (criteria.start_date) {
-            sql += ` AND DATE(order_datetime) >= ?`;
-            params.push(moment(criteria.start_date).format("yyyy-MM-DD"));
-        }
-        if (criteria.end_date) {
-            sql += ` AND DATE(order_datetime) <= ?`;
-            params.push(moment(criteria.end_date).format("yyyy-MM-DD"));
-        }
-
-        sql += ` ORDER BY order_date DESC, RO.invoice_number DESC
+            ${from}
+         ORDER BY order_date DESC, RO.invoice_number DESC, RO.order_id DESC
         LIMIT ? OFFSET ?`;
-        params.push(criteria.limit || 100);
-        params.push(criteria.offset || 0);
 
-        const [rows] = await pool.query(sql, params);
-        return rows;
+        const [rows] = await pool.query(sql, [...params, page.limit, page.offset]);
+        return pageResult(page, rows, async () => {
+            const [[{ total }]] = await pool.query(
+                `SELECT COUNT(*) AS total ${from}`,
+                params,
+            );
+            return total;
+        });
     }
 
     // lines of one return, same shape the list used to embed; scoped through
@@ -347,38 +361,43 @@ class History {
         return results;
     }
 
-    //fetch products dispose history
+    //fetch products dispose history. Capped and paged like fetchPaymentHistory; the
+    // total counts disposals (one row each after the GROUP BY), not their lines.
     static async fetchDisposeHistory(database_id, criteria) {
-        let sql = `SELECT 
-					DP.*,
-					DATE(DP.dispose_datetime) AS dispose_date,
-					JSON_ARRAYAGG(JSON_OBJECT('product_id', DI.product_id, 'product_name', S.product_name, 'quantity', DI.quantity, 'unit_cost', DI.unit_cost)) items
-				FROM dispose_products DP
+        const page = pageOf(criteria);
+        let from = `FROM dispose_products DP
 				INNER JOIN dispose_products_items DI ON DP.dispose_id = DI.dispose_id
 				INNER JOIN products S ON S.product_id = DI.product_id
 				WHERE DP.is_deleted = 0 AND DP.database_id = ?`;
         const params = [database_id];
         if (criteria.invoice_number) {
-            sql += ` AND DP.invoice_number = ?`;
+            from += ` AND DP.invoice_number = ?`;
             params.push(criteria.invoice_number);
         }
-        if (criteria.start_date) {
-            sql += ` AND DATE(DP.dispose_datetime) >= ?`;
-            params.push(moment(criteria.start_date).format("yyyy-MM-DD"));
-        }
-        if (criteria.end_date) {
-            sql += ` AND DATE(DP.dispose_datetime) <= ?`;
-            params.push(moment(criteria.end_date).format("yyyy-MM-DD"));
-        }
+        from += dayRange(
+            "DP.dispose_datetime",
+            searchDay(criteria.start_date, "start_date"),
+            searchDay(criteria.end_date, "end_date"),
+            params,
+        );
 
-        sql += ` GROUP BY DP.dispose_id 
-		ORDER BY dispose_date DESC, DP.invoice_number DESC
+        const sql = `SELECT 
+					DP.*,
+					DATE(DP.dispose_datetime) AS dispose_date,
+					JSON_ARRAYAGG(JSON_OBJECT('product_id', DI.product_id, 'product_name', S.product_name, 'quantity', DI.quantity, 'unit_cost', DI.unit_cost)) items
+				${from}
+		GROUP BY DP.dispose_id 
+		ORDER BY dispose_date DESC, DP.invoice_number DESC, DP.dispose_id DESC
 			LIMIT ? OFFSET ?`;
-        params.push(criteria.limit || 100);
-        params.push(criteria.offset || 0);
 
-        const [rows] = await pool.query(sql, params);
-        return rows;
+        const [rows] = await pool.query(sql, [...params, page.limit, page.offset]);
+        return pageResult(page, rows, async () => {
+            const [[{ total }]] = await pool.query(
+                `SELECT COUNT(DISTINCT DP.dispose_id) AS total ${from}`,
+                params,
+            );
+            return total;
+        });
     }
 
     // fetch dispose items history
@@ -398,14 +417,12 @@ class History {
             sql += ` AND dp.invoice_number LIKE ?`;
             params.push(`%${criteria.invoice_number}%`);
         }
-        if (criteria.start_date) {
-            sql += ` AND DATE(dp.dispose_datetime) >= ?`;
-            params.push(moment(criteria.start_date).format("yyyy-MM-DD"));
-        }
-        if (criteria.end_date) {
-            sql += ` AND DATE(dp.dispose_datetime) <= ?`;
-            params.push(moment(criteria.end_date).format("yyyy-MM-DD"));
-        }
+        sql += dayRange(
+            "dp.dispose_datetime",
+            searchDay(criteria.start_date, "start_date"),
+            searchDay(criteria.end_date, "end_date"),
+            params,
+        );
 
         sql += ` ORDER BY dp.dispose_datetime DESC`;
 

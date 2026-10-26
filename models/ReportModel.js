@@ -94,13 +94,15 @@ class ReportModel {
     }
 
     // get total orders and returns
+    // Every count takes whole days, the end day included (DATE(): a bare BETWEEN on the
+    // datetime stopped at 00:00 of the end day, date audit D-16).
     static async getTotalOrders(startDate, endDate, database_id) {
         const start_date = moment(startDate)
             .tz("Asia/Beirut")
             .format("YYYY-MM-DD");
         const end_date = moment(endDate).tz("Asia/Beirut").format("YYYY-MM-DD");
         const query = `SELECT
-    (SELECT COUNT(*) FROM sales_orders WHERE order_datetime BETWEEN ? AND ? AND database_id = ? AND is_deleted = 0) AS total_orders,
+    (SELECT COUNT(*) FROM sales_orders WHERE DATE(order_datetime) BETWEEN ? AND ? AND database_id = ? AND is_deleted = 0) AS total_orders,
 
 	(SELECT COALESCE(SUM(quantity), 0) FROM sales_order_items soi
         INNER JOIN sales_orders so ON so.order_id = soi.order_id

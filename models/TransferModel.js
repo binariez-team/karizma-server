@@ -1,5 +1,32 @@
 const pool = require("../config/database");
-const moment = require("moment-timezone");
+const {
+    bounds,
+    nowBeirut,
+    resolveEditedDatetime,
+} = require("../utils/beirutTime");
+
+// money_transfers.confirmed_at (date audit D-12, owner decision Q7) is a manual
+// migration, so it is only read and written once the column exists: a deploy that runs
+// before the ALTER must never break the transfer list (every login loads it) or a
+// confirmation. A "yes" is kept for the life of the process; a "no" or a failed check is
+// asked again on the next call, so the column is used as soon as the ALTER has run,
+// without a restart. `runner` is the caller's connection inside a transaction (see
+// getMoneyAccountId), else the pool.
+let confirmedAtExists = false;
+const hasConfirmedAt = async (runner = pool) => {
+    if (confirmedAtExists) return true;
+    try {
+        const [rows] = await runner.query(
+            `SELECT 1 FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'money_transfers'
+            AND COLUMN_NAME = 'confirmed_at'`,
+        );
+        confirmedAtExists = rows.length > 0;
+    } catch (error) {
+        console.error("confirmed_at column check failed:", error.message);
+    }
+    return confirmedAtExists;
+};
 
 class Transfer {
     // The accounts a transfer can be sent from: the dialog's "Source" options (client
@@ -111,7 +138,13 @@ class Transfer {
     }
 
     // get all money transfers for a specific database_id
+    // `criteria` is the controller's checked search (readSearch): days are strict
+    // 'YYYY-MM-DD', ids positive integers. confirmed_at is when the receiver confirmed
+    // (NULL while pending, and for transfers confirmed before the column existed).
     static async getAll(database_id, criteria) {
+        const confirmedAt = (await hasConfirmedAt())
+            ? "mt.confirmed_at"
+            : "NULL AS confirmed_at";
         let sql = `
         SELECT 
             mt.transfer_id,
@@ -122,6 +155,7 @@ class Transfer {
             mt.from_database_id,
             mt.to_database_id,
             mt.is_approved,
+            ${confirmedAt},
 
             -- Names
             db_from.database_name AS from_database_name,
@@ -169,17 +203,23 @@ class Transfer {
             params.push(criteria.to_database_id);
         }
 
+        if (criteria.other_database_id) {
+            sql += ` AND (mt.from_database_id = ? OR mt.to_database_id = ?)`;
+            params.push(criteria.other_database_id, criteria.other_database_id);
+        }
+
+        // Inclusive days as half-open Beirut wall-clock bounds
         if (criteria.start_date) {
-            sql += ` AND DATE(mt.transfer_datetime) >= ?`;
-            params.push(moment(criteria.start_date).format("YYYY-MM-DD"));
+            sql += ` AND mt.transfer_datetime >= ?`;
+            params.push(bounds(criteria.start_date, criteria.start_date).lo);
         }
 
         if (criteria.end_date) {
-            sql += ` AND DATE(mt.transfer_datetime) <= ?`;
-            params.push(moment(criteria.end_date).format("YYYY-MM-DD"));
+            sql += ` AND mt.transfer_datetime < ?`;
+            params.push(bounds(criteria.end_date, criteria.end_date).hi);
         }
 
-        sql += ` ORDER BY mt.transfer_datetime DESC`;
+        sql += ` ORDER BY mt.transfer_datetime DESC, mt.transfer_id DESC`;
 
         const [rows] = await pool.execute(sql, params);
 
@@ -188,7 +228,8 @@ class Transfer {
 
     // create transfer money
     // Returns false (nothing written) when to_database_id is not a database the
-    // receiver list offers this caller.
+    // receiver list offers this caller. transferData.transfer_datetime is the stored
+    // datetime the controller resolved (date audit Q3/Q4).
     static async create(database_id, transferData) {
         const connection = await pool.getConnection();
         try {
@@ -209,11 +250,6 @@ class Transfer {
                 await connection.rollback();
                 return false;
             }
-
-            moment.tz.setDefault("Asia/Beirut");
-            transferData.transfer_datetime = moment(
-                transferData.transfer_datetime,
-            ).format(`YYYY-MM-DD ${moment().format("HH:mm:ss")}`);
 
             let [[{ number }]] = await connection.query(
                 `SELECT IFNULL(MAX(CAST(SUBSTRING(journal_number , 4) AS UNSIGNED)), 1000) + 1 AS number FROM journal_vouchers jv where journal_number like 'TRA%'`,
@@ -283,8 +319,11 @@ class Transfer {
     // update transfer money
     // Only the sender, and only while the transfer is pending. The receiver cannot be
     // changed (the dialog shows it read-only): the stored one is kept, named in the
-    // notes and returned for the socket notification.
-    static async update(database_id, transfer_id, transferData) {
+    // notes and returned for the socket notification. The date follows the edit rule
+    // (date audit D-08, Q5): the stored date and time while the day is left alone, else
+    // the new day at the stored time of day (the picker is date-only); `now` is the
+    // request's stamp. A refused date throws a DateError.
+    static async update(database_id, transfer_id, transferData, now) {
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
@@ -312,10 +351,11 @@ class Transfer {
                 return { status: Transfer.NO_VOUCHER };
             }
 
-            moment.tz.setDefault("Asia/Beirut");
-            transferData.transfer_datetime = moment(
+            transferData.transfer_datetime = resolveEditedDatetime(
                 transferData.transfer_datetime,
-            ).format(`YYYY-MM-DD HH:mm:ss`);
+                transfer.transfer_datetime,
+                { field: "transfer_datetime", now },
+            );
 
             // update money_transfer record
             const updateTransferQuery = `UPDATE money_transfers SET transfer_datetime = ?, amount = ?, money_account = ? WHERE transfer_id = ? AND from_database_id = ?`;
@@ -460,8 +500,12 @@ class Transfer {
     }
 
     // confirm transfer
-    // Only the receiver, and only while the transfer is pending.
-    static async confirmTransfer(database_id, transfer_id) {
+    // Only the receiver, and only while the transfer is pending. The receiver's cash
+    // line is dated at the confirmation, `now` (the request's stamp; date audit D-12,
+    // owner decision Q7): until then the money is in transit, already out of the sender's
+    // cash and not yet in the receiver's. The send date stays on the transfer, its voucher
+    // and the sender's line.
+    static async confirmTransfer(database_id, transfer_id, now = nowBeirut()) {
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
@@ -491,12 +535,19 @@ class Transfer {
                 return { status: Transfer.NO_VOUCHER };
             }
 
-            // set is_approved to 1
-            const TransferQuery = `UPDATE money_transfers SET is_approved = 1 WHERE transfer_id = ? AND to_database_id = ?`;
-            await connection.query(TransferQuery, [
-                transfer.transfer_id,
-                database_id,
-            ]);
+            // set is_approved to 1, and record when
+            if (await hasConfirmedAt(connection)) {
+                await connection.query(
+                    `UPDATE money_transfers SET is_approved = 1, confirmed_at = ? WHERE transfer_id = ? AND to_database_id = ?`,
+                    [now, transfer.transfer_id, database_id],
+                );
+            } else {
+                const TransferQuery = `UPDATE money_transfers SET is_approved = 1 WHERE transfer_id = ? AND to_database_id = ?`;
+                await connection.query(TransferQuery, [
+                    transfer.transfer_id,
+                    database_id,
+                ]);
+            }
 
             const moneyAccountId = await Transfer.getMoneyAccountId(
                 connection,
@@ -541,7 +592,7 @@ class Transfer {
             const toDatabase = {
                 database_id: transfer.to_database_id,
                 journal_id_fk: voucher.journal_id,
-                journal_date: transfer.transfer_datetime,
+                journal_date: now,
                 account_id_fk: moneyAccountId,
                 debit: transfer.amount,
                 credit: 0,

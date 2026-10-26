@@ -1,12 +1,14 @@
 const pool = require("../config/database");
-const moment = require("moment");
-const momentTz = require("moment-timezone");
+const { nowBeirut } = require("../utils/beirutTime");
 const { ACTOR_COLUMNS, actorJoins } = require("./OrderActors");
+const { searchDay, dayRange, pageOf, pageResult } = require("./HistorySearch");
 
 // deliver_orders.approved_at (reports plan §7.2) is a manual migration, so it is only
 // written once the column exists: an early deploy must never break approvals. The check
-// runs on the first approval (not at load, so the model loads without a query) and its
-// answer is kept for the life of the process; a failed check is not kept and is retried.
+// runs on the first approval (not at load, so the model loads without a query). Only a
+// "yes" is kept for the life of the process: a "no" or a failed check is asked again on
+// the next approval, so approvals made after the ALTER are stamped without a restart
+// (date audit D-17: they used to stay NULL until the server restarted).
 let approvedAtCheck = null;
 const hasApprovedAt = () => {
     if (!approvedAtCheck) {
@@ -16,7 +18,10 @@ const hasApprovedAt = () => {
                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'deliver_orders'
                 AND COLUMN_NAME = 'approved_at'`,
             )
-            .then(([rows]) => rows.length > 0)
+            .then(([rows]) => {
+                if (!rows.length) approvedAtCheck = null;
+                return rows.length > 0;
+            })
             .catch((error) => {
                 approvedAtCheck = null;
                 console.error("approved_at column check failed:", error.message);
@@ -34,63 +39,76 @@ const hasApprovedAt = () => {
 const invoiceContains = (term) =>
     `%${String(term).replace(/[\\%_]/g, "\\$&")}%`;
 
+// The date filters of the Sent and Received lists on the dispatch time: From / To
+// (both inclusive) and the single day older client bundles send, each a Beirut day
+// (HistorySearch; the controller's deliverCriteria has already refused a bad one).
+const deliverDays = (criteria, params) => {
+    const day = searchDay(criteria.order_date, "order_date");
+    return (
+        dayRange(
+            "O.order_datetime",
+            searchDay(criteria.start_date, "start_date"),
+            searchDay(criteria.end_date, "end_date"),
+            params,
+        ) + dayRange("O.order_datetime", day, day, params)
+    );
+};
+
+// the total of a paged deliver list: its FROM ... WHERE with the same params
+const countOf = async (from, params) => {
+    const [[{ total }]] = await pool.query(
+        `SELECT COUNT(*) AS total ${from}`,
+        params,
+    );
+    return total;
+};
+
 class UserHistory {
     // fetch deliver invoices sent
-    // headers only — lines are loaded per invoice by fetchDeliverItems
+    // headers only — lines are loaded per invoice by fetchDeliverItems. Capped: the
+    // newest `limit` rows from `offset`, or { rows, total, limit, offset } when the
+    // screen sends paged: true (D-13, HistorySearch).
     static async fetchDeliverHistory(database_id, criteria) {
-        let sql = `SELECT
-                O.*,
-                U.database_name AS first_name,
-                DATE(O.order_datetime) AS order_date,
-                ${ACTOR_COLUMNS}
-            	FROM deliver_orders O
+        const page = pageOf(criteria);
+        let from = `FROM deliver_orders O
                 INNER JOIN user_database U ON O.database_id = U.database_id
                 ${actorJoins("O")}
 				WHERE O.is_deleted = 0
 				AND O.admin_id_fk = ? `;
         const params = [database_id];
         if (criteria.invoice_number) {
-            sql += ` AND O.invoice_number LIKE ?`;
+            from += ` AND O.invoice_number LIKE ?`;
             params.push(invoiceContains(criteria.invoice_number));
         }
         // the recipient (validated positive integer in the controller); ANDed
         // with admin_id_fk above, so it only narrows the caller's own sends
         if (criteria.user_id) {
-            sql += ` AND O.database_id = ?`;
+            from += ` AND O.database_id = ?`;
             params.push(criteria.user_id);
         }
-        // From / To (yyyy-MM-dd, both inclusive)
-        if (criteria.start_date) {
-            sql += ` AND DATE(order_datetime) >= ?`;
-            params.push(moment(criteria.start_date).format("yyyy-MM-DD"));
-        }
-        if (criteria.end_date) {
-            sql += ` AND DATE(order_datetime) <= ?`;
-            params.push(moment(criteria.end_date).format("yyyy-MM-DD"));
-        }
-        // single day sent by client bundles from before From / To
-        if (criteria.order_date) {
-            sql += ` AND DATE(order_datetime) = ?`;
-            params.push(moment(criteria.order_date).format("yyyy-MM-DD"));
-        }
+        from += deliverDays(criteria, params);
 
-        sql += ` ORDER BY order_date DESC, O.invoice_number DESC
-        LIMIT ? OFFSET ?`;
-        params.push(criteria.limit || 100);
-        params.push(criteria.offset || 0);
-
-        const [rows] = await pool.query(sql, params);
-        return rows;
-    }
-
-    // fetch received deliveries (headers only)
-    static async fetchReceivedDeliveries(database_id, criteria) {
-        let sql = `SELECT
+        const sql = `SELECT
                 O.*,
                 U.database_name AS first_name,
                 DATE(O.order_datetime) AS order_date,
                 ${ACTOR_COLUMNS}
-            	FROM deliver_orders O
+            	${from}
+        ORDER BY order_date DESC, O.invoice_number DESC, O.order_id DESC
+        LIMIT ? OFFSET ?`;
+
+        const [rows] = await pool.query(sql, [
+            ...params,
+            page.limit,
+            page.offset,
+        ]);
+        return pageResult(page, rows, () => countOf(from, params));
+    }
+
+    // fetch received deliveries (headers only), capped and paged like the sent list
+    static async fetchReceivedDeliveries(database_id, criteria) {
+        const page = pageOf(criteria);
+        let from = `FROM deliver_orders O
                 INNER JOIN user_database U ON O.admin_id_fk = U.database_id
                 ${actorJoins("O")}
 				WHERE O.is_deleted = 0
@@ -98,37 +116,32 @@ class UserHistory {
 				AND O.database_id = ? `;
         const params = [database_id];
         if (criteria.invoice_number) {
-            sql += ` AND O.invoice_number LIKE ?`;
+            from += ` AND O.invoice_number LIKE ?`;
             params.push(invoiceContains(criteria.invoice_number));
         }
         // the sender (validated positive integer in the controller); ANDed
         // with database_id above, so it only narrows the caller's own receipts
         if (criteria.user_id) {
-            sql += ` AND O.admin_id_fk = ?`;
+            from += ` AND O.admin_id_fk = ?`;
             params.push(criteria.user_id);
         }
-        // From / To (yyyy-MM-dd, both inclusive)
-        if (criteria.start_date) {
-            sql += ` AND DATE(order_datetime) >= ?`;
-            params.push(moment(criteria.start_date).format("yyyy-MM-DD"));
-        }
-        if (criteria.end_date) {
-            sql += ` AND DATE(order_datetime) <= ?`;
-            params.push(moment(criteria.end_date).format("yyyy-MM-DD"));
-        }
-        // single day sent by client bundles from before From / To
-        if (criteria.order_date) {
-            sql += ` AND DATE(order_datetime) = ?`;
-            params.push(moment(criteria.order_date).format("yyyy-MM-DD"));
-        }
+        from += deliverDays(criteria, params);
 
-        sql += ` ORDER BY order_date DESC, O.invoice_number DESC
+        const sql = `SELECT
+                O.*,
+                U.database_name AS first_name,
+                DATE(O.order_datetime) AS order_date,
+                ${ACTOR_COLUMNS}
+            	${from}
+        ORDER BY order_date DESC, O.invoice_number DESC, O.order_id DESC
         LIMIT ? OFFSET ?`;
-        params.push(criteria.limit || 100);
-        params.push(criteria.offset || 0);
 
-        const [rows] = await pool.query(sql, params);
-        return rows;
+        const [rows] = await pool.query(sql, [
+            ...params,
+            page.limit,
+            page.offset,
+        ]);
+        return pageResult(page, rows, () => countOf(from, params));
     }
 
     // Senders for the received list's user filter, taken from the same rows
@@ -200,6 +213,10 @@ class UserHistory {
     // caller — it selects whose inventory the opening cost basis is copied from.
     static async approvePendingInvoice(id, database_id) {
         const withApprovedAt = await hasApprovedAt();
+        // One Beirut stamp for the whole approval (D-01, D-17): approved_at and every
+        // receiver DELIVER row below carry the same time, never MySQL's clock (UTC on
+        // production), so the receipt sits where the in-transit cut expects it.
+        const approved_at = nowBeirut();
         const connection = await pool.getConnection();
 
         try {
@@ -241,11 +258,10 @@ class UserHistory {
             }
 
             // 2. Approve order, stamped with the Beirut wall clock when the column exists
-            // (momentTz: plain `moment` has no .tz unless moment-timezone was loaded first)
             if (withApprovedAt) {
                 await connection.query(
                     `UPDATE deliver_orders SET is_approved = 1, approved_at = ? WHERE order_id = ?`,
-                    [momentTz.tz("Asia/Beirut").format("YYYY-MM-DD HH:mm:ss"), id],
+                    [approved_at, id],
                 );
             } else {
                 await connection.query(
@@ -391,12 +407,12 @@ class UserHistory {
                     );
                 }
 
-                // 10. Insert inventory transaction
+                // 10. Insert inventory transaction, at the approval time
                 await connection.query(
                     `INSERT INTO inventory_transactions
-                 (product_id_fk, database_id, quantity, transaction_type, order_id_fk)
-                 VALUES (?, ?, ?, 'DELIVER', ?)`,
-                    [record.product_id, database_id, incomingQty, id],
+                 (product_id_fk, database_id, quantity, transaction_type, order_id_fk, transaction_datetime)
+                 VALUES (?, ?, ?, 'DELIVER', ?, ?)`,
+                    [record.product_id, database_id, incomingQty, id, approved_at],
                 );
             }
 
@@ -429,10 +445,9 @@ class UserHistory {
             sql += ` AND jv.journal_number = ?`;
             params.push(criteria.payment_number);
         }
-        if (criteria.payment_date) {
-            sql += ` AND DATE(jv.journal_date) = ?`;
-            params.push(moment(criteria.payment_date).format("yyyy-MM-DD"));
-        }
+        // one Beirut day (HistorySearch)
+        const day = searchDay(criteria.payment_date, "payment_date");
+        sql += dayRange("jv.journal_date", day, day, params);
         sql += ` ORDER BY payment_date DESC, jv.journal_number DESC`;
 
         const [transfers] = await pool.query(sql, params);

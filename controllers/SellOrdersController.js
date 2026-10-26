@@ -1,5 +1,6 @@
 const SellOrders = require("../models/SellOrdersModel");
 const { actorId } = require("../models/OrderActors");
+const { requestNow, handleDateError } = require("../utils/beirutTime");
 
 // Every line of a sale must move a positive quantity. The model
 // books `-quantity` as the SALE stock movement, so a negative line (e.g. a "-2*CODE"
@@ -69,6 +70,8 @@ exports.addOrder = async (req, res, next) => {
 
         order.database_id = database_id;
 
+        // Q1: the sale is dated now (this request's Beirut stamp); a date in the
+        // body is ignored
         const result = await SellOrders.addOrder(
             order,
             items,
@@ -77,6 +80,7 @@ exports.addOrder = async (req, res, next) => {
             actorId(req.user),
             quotation_id,
             needs_review,
+            requestNow(req),
         );
         const new_order = await SellOrders.getAddedOrderById(
             result.order,
@@ -122,7 +126,8 @@ exports.editOrder = async (req, res, next) => {
         );
         res.status(201).json(new_order);
     } catch (error) {
-        next(error);
+        // a changed sale date is a 400 { code: "BAD_DATE", message, field } (Q2)
+        handleDateError(error, res, next);
     }
 };
 

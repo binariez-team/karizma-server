@@ -1,14 +1,15 @@
-const moment = require("moment-timezone");
 const UserHistory = require("../models/UserHistoryModel");
 const User = require("../models/UserModel");
+const { MAX_LIMIT, searchDay } = require("../models/HistorySearch");
+const { handleDateError } = require("../utils/beirutTime");
 
 const isScalar = (value) =>
     typeof value === "string" || typeof value === "number";
 
 // deliver_orders.invoice_number is varchar(255): a longer term can't match
 const INVOICE_MAX_LENGTH = 255;
-// largest page a deliver search returns (the client sends no limit: 100)
-const MAX_LIMIT = 500;
+// largest page a deliver search returns (the client sends no limit: 100), shared
+// with the other history searches (HistorySearch)
 
 // limit/offset: absent means the default; otherwise an integer in [min, max],
 // else null
@@ -53,24 +54,19 @@ function deliverCriteria(body) {
         return { error: "Invalid paging" };
     }
 
-    // The models format these with moment(): only an ISO date/datetime string
-    // (the client's yyyy-MM-dd, older bundles' "yyyy-MM-dd HH:mm:ss") or epoch
-    // ms, in DATE's year range, so nothing reaches SQL as "Invalid date".
+    // Each date is read as the Beirut day it names (HistorySearch.searchDay: the
+    // client's yyyy-MM-dd, older bundles' "yyyy-MM-dd HH:mm:ss", an ISO instant or
+    // epoch ms, years 1900–2099), so nothing reaches SQL as "Invalid date".
     for (const key of ["start_date", "end_date", "order_date"]) {
         const value = criteria[key];
         if (value == null || value === "") continue;
-        const day =
-            typeof value === "string"
-                ? moment(value, moment.ISO_8601, true)
-                : typeof value === "number"
-                ? moment(value)
-                : null;
-        if (!day?.isValid() || day.year() < 1000 || day.year() > 9999) {
+        try {
+            // passed on as the day itself: the models skip a blank date, and
+            // epoch 0 is a valid one (1970-01-01) that would drop the filter
+            criteria[key] = searchDay(value, key);
+        } catch (error) {
             return { error: "Invalid date" };
         }
-        // passed on as the day itself: the models skip a falsy date, and
-        // epoch 0 is a valid one (1970-01-01) that would drop the filter
-        criteria[key] = day.format("YYYY-MM-DD");
     }
     return { criteria };
 }
@@ -195,6 +191,6 @@ exports.fetchUserMoneyTransferHistory = async (req, res, next) => {
         );
         res.status(200).send(transfers);
     } catch (error) {
-        next(error);
+        handleDateError(error, res, next);
     }
 };

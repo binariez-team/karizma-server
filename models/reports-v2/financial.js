@@ -172,8 +172,9 @@ WHERE jv.database_id IN (?) AND jv.is_deleted = 0
 GROUP BY jv.database_id`;
 
 // Cash and whish movements by class (plan §6.2 D), keyed on ji.database_id like M20
-// (a confirmed transfer's receiver line sits on the sender's voucher). Same filters as
-// M20-AT, so opening + flows = closing. Corrections are tested before any description:
+// (a confirmed transfer's receiver line sits on the sender's voucher). Same filters and
+// the same line date as M20-AT (M.CASH_LINE_DATE: a transfer comes in on the day its
+// receiver confirmed it, Q7), so opening + flows = closing. Corrections are tested before any description:
 // a cash correction's description is the user's free text. Shares taken (Phase 7.1:
 // SHR approval vouchers and their SHR…-R reversals, which net in the same class) are
 // tested right after expenses, then the admin's corrections with reasons by their number
@@ -202,7 +203,7 @@ SELECT ji.database_id, ji.account_id_fk,
   ROUND(SUM(ji.debit - ji.credit),2) AS amount
 FROM journal_items ji JOIN journal_vouchers jv ON jv.journal_id = ji.journal_id_fk
 WHERE ji.database_id IN (?) AND ji.is_deleted = 0 AND ji.account_id_fk IN (?, ?)
-  AND jv.journal_date >= ? AND jv.journal_date < ?
+  AND ${M.CASH_LINE_DATE} >= ? AND ${M.CASH_LINE_DATE} < ?
 GROUP BY ji.database_id, ji.account_id_fk, flow`;
 
 // The net customer-balance movement by class (plan §6.2 E), over live customers' partner
@@ -475,7 +476,7 @@ async function getFinancial({ scope, params, reports, directory, restricted, now
     // Never more than 4 queries at a time
     const [
         sales, returns, disposed, expensesSum, counts, written, cashAtRows, flowRows,
-        recvAt, recvMove, expenseList, mismatch, pending, purchasedC,
+        recvAt, recvMove, expenseList, mismatch, pending, pendingAtClose, purchasedC,
         mSales, mReturns, mDisposed, mExpenses, cashDiffs,
     ] = await M.runLimited([
         () => M.salesTotals(T, lo, hi),
@@ -491,6 +492,7 @@ async function getFinancial({ scope, params, reports, directory, restricted, now
         () => expenseRows(T, lo, hi),
         async () => cashSaleMismatch(T, await ids(), lo, hi),
         () => M.pendingTransfers(T),
+        () => M.pendingTransfersAt(T, hi),
         withPurchases ? () => purchases(adminDb, lo, hi) : () => null,
         settle ? () => M.salesTotals(userIds, sharesLo, sharesHi, "%Y-%m") : () => [],
         settle ? () => M.returnsTotals(userIds, sharesLo, sharesHi, "%Y-%m") : () => [],
@@ -615,9 +617,12 @@ async function getFinancial({ scope, params, reports, directory, restricted, now
     const flowOf = (t, f) => flowCells.get(`${t}|${f}`) || { cash_c: 0, whish_c: 0 };
     const atOf = (t) =>
         cashAtRows.get(t) || { open: { cash_c: 0, whish_c: 0 }, close: { cash_c: 0, whish_c: 0 } };
+    // The transfers on their way at the closing cut (hi): out of the sender's closing
+    // cash, not yet in the receiver's (Q7). For a range that ends after today these are
+    // the pending transfers of now; the PENDING_TRANSFERS note always counts those.
     const pendingSum = (list) => sum(list, (p) => p.amount_c);
-    const pendingOut = (t) => pendingSum(pending.filter((p) => p.from_database_id === t));
-    const pendingIn = (t) => pendingSum(pending.filter((p) => p.to_database_id === t));
+    const pendingOut = (t) => pendingSum(pendingAtClose.filter((p) => p.from_database_id === t));
+    const pendingIn = (t) => pendingSum(pendingAtClose.filter((p) => p.to_database_id === t));
 
     const cash_flow = {};
     if (combined) {
@@ -642,8 +647,8 @@ async function getFinancial({ scope, params, reports, directory, restricted, now
             opening: atSum("open"),
             closing: atSum("close"),
             flows,
-            // every pending transfer once, whichever side of it is in T
-            cash_in_transit: toMoney(pendingSum(pending)),
+            // every transfer in transit at the close once, whichever side of it is in T
+            cash_in_transit: toMoney(pendingSum(pendingAtClose)),
         };
         if (withPurchases) col.purchases = toMoney(purchasedC);
         cash_flow.combined = col;
