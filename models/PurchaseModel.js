@@ -2,6 +2,7 @@ const pool = require("../config/database");
 const Accounts = require("./AccountsModel");
 const Product = require("./AdminStockModel");
 const { nowBeirut, resolveNewDatetime } = require("../utils/beirutTime");
+const { nextNumber } = require("./NumberSequence");
 
 const blank = (value) => value === undefined || value === null || value === "";
 
@@ -196,11 +197,12 @@ class PurchaseOrders {
                               withTime: true,
                           });
 
-                let [[{ number }]] = await connection.query(
-                    `SELECT IFNULL(MAX(CAST(SUBSTRING(journal_number , 4) AS UNSIGNED)), 1000) + 1 AS number FROM journal_vouchers jv where journal_number like 'REC%'`
-                );
+                // Read before the number is taken: from then on this transaction holds
+                // the REC sequence row until it ends (models/NumberSequence.js)
+                let [_531] = await Accounts.getIdByAccountNumber("531");
+                let [_401] = await Accounts.getIdByAccountNumber("401");
 
-                let payment_number = `REC${number.toString().padStart(4, "0")}`;
+                let payment_number = await nextNumber(connection, "REC");
 
                 //insert to vouchers and journal_items
                 let query = `INSERT INTO journal_vouchers ( journal_number, database_id, journal_date, journal_description, total_value) VALUES (?, ?, ?, ?, ?)`;
@@ -211,8 +213,6 @@ class PurchaseOrders {
                     "Supplier Payment",
                     payment.amount,
                 ]);
-
-                let [_531] = await Accounts.getIdByAccountNumber("531");
 
                 const firstItem = {
                     journal_id_fk: journal_voucher.insertId,
@@ -229,7 +229,6 @@ class PurchaseOrders {
                     firstItem
                 );
 
-                let [_401] = await Accounts.getIdByAccountNumber("401");
                 const secondItem = {
                     journal_id_fk: journal_voucher.insertId,
                     journal_date: payment.payment_date,

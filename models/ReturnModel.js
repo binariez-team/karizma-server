@@ -6,6 +6,7 @@ const {
     resolveNewDatetime,
     resolveEditedDatetime,
 } = require("../utils/beirutTime");
+const { nextNumber } = require("./NumberSequence");
 
 // ##############################################################################################
 // ####################### dates (date audit 2026-10-25) ########################################
@@ -307,11 +308,12 @@ class ReturnModel {
                 // payment_date, and it names the return so it can follow it (Q8)
                 payment.payment_date = order.order_datetime;
 
-                let [[{ number }]] = await connection.query(
-                    `SELECT IFNULL(MAX(CAST(SUBSTRING(journal_number , 4) AS UNSIGNED)), 1000) + 1 AS number FROM journal_vouchers jv where journal_number like 'PAY%'`,
-                );
+                // Read before the number is taken: from then on this transaction holds
+                // the PAY sequence row until it ends (models/NumberSequence.js)
+                let [_531] = await Accounts.getIdByAccountNumber("531");
+                let [_413] = await Accounts.getIdByAccountNumber("413");
 
-                let payment_number = `PAY${number.toString().padStart(4, "0")}`;
+                let payment_number = await nextNumber(connection, "PAY");
 
                 //insert to vouchers and journal_items
                 let query = `INSERT INTO journal_vouchers ( database_id, journal_number, journal_date, journal_description, reference_number, total_value) VALUES (?, ?, ?, ?, ?, ?)`;
@@ -323,8 +325,6 @@ class ReturnModel {
                     order.invoice_number,
                     payment.amount,
                 ]);
-
-                let [_531] = await Accounts.getIdByAccountNumber("531");
 
                 const firstItem = {
                     journal_id_fk: journal_voucher.insertId,
@@ -343,7 +343,6 @@ class ReturnModel {
                     firstItem,
                 );
 
-                let [_413] = await Accounts.getIdByAccountNumber("413");
                 const secondItem = {
                     journal_id_fk: journal_voucher.insertId,
                     journal_date: payment.payment_date,

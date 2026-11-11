@@ -1,6 +1,7 @@
 const pool = require("../config/database");
 const Accounts = require("./AccountsModel");
 const { resolveEditedDatetime } = require("../utils/beirutTime");
+const { nextNumber } = require("./NumberSequence");
 
 class Payment {
     // journal_description of the vouchers this model creates and may edit/delete
@@ -74,11 +75,14 @@ class Payment {
                 return null;
             }
 
-            let [[{ number }]] = await connection.query(
-                `SELECT IFNULL(MAX(CAST(SUBSTRING(journal_number , 4) AS UNSIGNED)), 1000) + 1 AS number FROM journal_vouchers jv where journal_number like 'PAY%'`,
+            // Read before the number is taken: from then on this transaction holds the
+            // PAY sequence row until it ends (models/NumberSequence.js)
+            let [moneyAccount] = await Accounts.getIdByAccountNumber(
+                paymentData.money_account,
             );
+            let [_413] = await Accounts.getIdByAccountNumber("413");
 
-            let payment_number = `PAY${number.toString().padStart(4, "0")}`;
+            let payment_number = await nextNumber(connection, "PAY");
 
             //insert to vouchers and journal_items
             let query = `INSERT INTO journal_vouchers ( database_id, journal_number, journal_date, journal_description, journal_notes, total_value) VALUES (?, ?, ?, ?, ?, ?)`;
@@ -91,9 +95,6 @@ class Payment {
                 paymentData.amount,
             ]);
 
-            let [moneyAccount] = await Accounts.getIdByAccountNumber(
-                paymentData.money_account,
-            );
             const customer_name = customer.name;
 
             const firstItem = {
@@ -113,7 +114,6 @@ class Payment {
                 firstItem,
             );
 
-            let [_413] = await Accounts.getIdByAccountNumber("413");
             const secondItem = {
                 database_id: database_id,
                 journal_id_fk: journal_voucher.insertId,
@@ -323,11 +323,12 @@ class Payment {
                 return false;
             }
 
-            let [[{ number }]] = await connection.query(
-                `SELECT IFNULL(MAX(CAST(SUBSTRING(journal_number , 4) AS UNSIGNED)), 1000) + 1 AS number FROM journal_vouchers jv where journal_number like 'REC%'`,
-            );
+            // Read before the number is taken: from then on this transaction holds the
+            // REC sequence row until it ends (models/NumberSequence.js)
+            let [_531] = await Accounts.getIdByAccountNumber("531");
+            let [_401] = await Accounts.getIdByAccountNumber("401");
 
-            let payment_number = `REC${number.toString().padStart(4, "0")}`;
+            let payment_number = await nextNumber(connection, "REC");
 
             //insert to vouchers and journal_items
             let query = `INSERT INTO journal_vouchers (database_id, journal_number, journal_date, journal_description, total_value) VALUES (?, ?, ?, ?, ?)`;
@@ -338,8 +339,6 @@ class Payment {
                 "Supplier Payment",
                 paymentData.amount,
             ]);
-
-            let [_531] = await Accounts.getIdByAccountNumber("531");
 
             const firstItem = {
                 journal_id_fk: journal_voucher.insertId,
@@ -356,7 +355,6 @@ class Payment {
                 firstItem,
             );
 
-            let [_401] = await Accounts.getIdByAccountNumber("401");
             const secondItem = {
                 journal_id_fk: journal_voucher.insertId,
                 journal_date: paymentData.payment_date,

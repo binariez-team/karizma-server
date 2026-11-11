@@ -15,6 +15,7 @@ const {
     parseClientDate,
     plusSeconds,
 } = require("../utils/beirutTime");
+const { nextNumber } = require("./NumberSequence");
 
 // ##############################################################################################
 // ####################### dates (date audit 2026-10-25) ########################################
@@ -326,18 +327,46 @@ class SellOrders {
                 await connection.query(queries, params);
             }
 
+            // No query at all without a quotation, so a plain checkout is unchanged.
+            // markConverted never fails the sale for a bad/foreign/used quotation.
+            // Before the payments: it does not depend on them, and its UPDATE can wait
+            // on the quotation row (an edit in progress), which must not happen while
+            // this transaction holds the PAY sequence row (models/NumberSequence.js).
+            let quotation_converted = false;
+            if (quotation_id !== null && quotation_id !== undefined) {
+                quotation_converted = await Quotation.markConverted(
+                    connection,
+                    quotation_id,
+                    order_id,
+                    database_id,
+                    order.order_datetime,
+                );
+            }
+
             if (payment && order.customer_id) {
                 const [_413] = await Accounts.getIdByAccountNumber("413");
+
+                // Read before the first PAY number is taken: from then on this
+                // transaction holds the PAY sequence row until it ends
+                // (models/NumberSequence.js)
+                const [_531] = payment.cash_amount
+                    ? await Accounts.getIdByAccountNumber("531")
+                    : [];
+                const [_532] = payment.whish_amount
+                    ? await Accounts.getIdByAccountNumber("532")
+                    : [];
+                let customer_name = null;
+                if (payment.cash_amount || payment.whish_amount) {
+                    customer_name = await Customer.getCustomerNameById(
+                        payment.customer_id,
+                    );
+                }
 
                 // register cash payment
                 if (payment.cash_amount) {
                     payment.payment_date = plusSeconds(order.order_datetime, 1);
 
-                    let [[{ number }]] = await connection.query(
-                        `SELECT IFNULL(MAX(CAST(SUBSTRING(journal_number , 4) AS UNSIGNED)), 1000) + 1 AS number FROM journal_vouchers jv where journal_number like 'PAY%'`,
-                    );
-
-                    let payment_number = `PAY${number.toString().padStart(4, "0")}`;
+                    let payment_number = await nextNumber(connection, "PAY");
 
                     //insert to vouchers and journal_items
                     let query = `INSERT INTO journal_vouchers ( database_id, journal_number, journal_date, journal_description, journal_notes, total_value) VALUES (?, ?, ?, ?, ?, ?)`;
@@ -349,13 +378,6 @@ class SellOrders {
                         "531",
                         payment.cash_amount,
                     ]);
-
-                    const [_531] = await Accounts.getIdByAccountNumber("531");
-                    // const [_532] = await Accounts.getIdByAccountNumber("532");
-
-                    const customer_name = await Customer.getCustomerNameById(
-                        payment.customer_id,
-                    );
 
                     const firstItem = {
                         database_id: database_id,
@@ -389,11 +411,7 @@ class SellOrders {
                 if (payment.whish_amount) {
                     payment.payment_date = plusSeconds(order.order_datetime, 1);
 
-                    const [[{ number }]] = await connection.query(
-                        `SELECT IFNULL(MAX(CAST(SUBSTRING(journal_number , 4) AS UNSIGNED)), 1000) + 1 AS number FROM journal_vouchers jv where journal_number like 'PAY%'`,
-                    );
-
-                    const payment_number = `PAY${number.toString().padStart(4, "0")}`;
+                    const payment_number = await nextNumber(connection, "PAY");
 
                     //insert to vouchers and journal_items
                     const query = `INSERT INTO journal_vouchers ( database_id, journal_number, journal_date, journal_description, journal_notes, total_value) VALUES (?, ?, ?, ?, ?, ?)`;
@@ -405,12 +423,6 @@ class SellOrders {
                         "532",
                         payment.whish_amount,
                     ]);
-
-                    const [_532] = await Accounts.getIdByAccountNumber("532");
-
-                    const customer_name = await Customer.getCustomerNameById(
-                        payment.customer_id,
-                    );
 
                     const firstItem = {
                         database_id: database_id,
@@ -444,19 +456,6 @@ class SellOrders {
                         secondItem,
                     );
                 }
-            }
-
-            // No query at all without a quotation, so a plain checkout is unchanged.
-            // markConverted never fails the sale for a bad/foreign/used quotation.
-            let quotation_converted = false;
-            if (quotation_id !== null && quotation_id !== undefined) {
-                quotation_converted = await Quotation.markConverted(
-                    connection,
-                    quotation_id,
-                    order_id,
-                    database_id,
-                    order.order_datetime,
-                );
             }
 
             await connection.commit();
