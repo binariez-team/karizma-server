@@ -1,6 +1,14 @@
 const pool = require("../config/database");
 const { ACTOR_COLUMNS, actorJoins } = require("./OrderActors");
 const { searchDay, dayRange, pageOf, pageResult } = require("./HistorySearch");
+const {
+    REFUND,
+    linkedTo,
+    noNewerRefund,
+    REFUND_LINES,
+    LINKED_RETURN,
+    ROW_COLUMNS,
+} = require("./ReturnRefund");
 
 class History {
     // get product history. The running balance and the list are ordered by time, then
@@ -274,6 +282,64 @@ class History {
         return pageResult(page, rows, async () => {
             const [[{ total }]] = await pool.query(
                 `SELECT COUNT(*) AS total ${from}`,
+                params,
+            );
+            return total;
+        });
+    }
+
+    // fetch returned payments (money paid back to customers: 'Payment Returned', made
+    // with a return or on its own; models/ReturnRefund.js), newest first, one row per
+    // payment with the return it follows. Capped and paged like fetchPaymentHistory.
+    // Payment # and Return # match the end of the number, as payment history does
+    // ("1842" finds RET1842). Return # matches the number the row shows: the RET number
+    // a payment names, or, for one from before 2026-10-26 (which names none), the
+    // number of the return it follows. The old 'Payment' refunds (before 2026-06-27,
+    // booked the other way round) are not returned payments and are never listed.
+    static async fetchReturnedPaymentHistory(database_id, criteria) {
+        const page = pageOf(criteria);
+        let where = `WHERE P.is_deleted = 0 AND P.database_id = ? AND P.journal_description = '${REFUND}'`;
+        const params = [database_id];
+        if (criteria.payment_number) {
+            where += ` AND P.journal_number LIKE ?`;
+            params.push(`%${criteria.payment_number}`);
+        }
+        if (criteria.return_number) {
+            where += ` AND (P.reference_number LIKE ?
+                OR (P.reference_number IS NULL AND EXISTS (
+                    SELECT 1 FROM return_orders L
+                    WHERE ${linkedTo("L")} AND ${noNewerRefund("L")}
+                      AND L.invoice_number LIKE ?)))`;
+            params.push(
+                `%${criteria.return_number}`,
+                `%${criteria.return_number}`,
+            );
+        }
+        if (criteria.partner_id) {
+            // a positive integer (the controller checks it)
+            where += ` AND I.partner_id_fk = ?`;
+            params.push(criteria.partner_id);
+        }
+        where += dayRange(
+            "P.journal_date",
+            searchDay(criteria.start_date, "start_date"),
+            searchDay(criteria.end_date, "end_date"),
+            params,
+        );
+
+        const from = `FROM journal_vouchers P
+            ${REFUND_LINES}`;
+        const sql = `SELECT ${ROW_COLUMNS}
+            ${from}
+            ${LINKED_RETURN}
+            ${where}
+            ORDER BY payment_date DESC, P.journal_id DESC
+            LIMIT ? OFFSET ?`;
+
+        const [rows] = await pool.query(sql, [...params, page.limit, page.offset]);
+        return pageResult(page, rows, async () => {
+            const [[{ total }]] = await pool.query(
+                `SELECT COUNT(*) AS total ${from} ${where}`,
                 params,
             );
             return total;

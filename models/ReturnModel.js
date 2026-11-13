@@ -1,5 +1,6 @@
 const pool = require("../config/database");
 const Accounts = require("./AccountsModel");
+const Payment = require("./PaymentModel");
 const { stampActors, ACTOR_COLUMNS, actorJoins } = require("./OrderActors");
 const {
     nowBeirut,
@@ -7,6 +8,8 @@ const {
     resolveEditedDatetime,
 } = require("../utils/beirutTime");
 const { nextNumber } = require("./NumberSequence");
+const { refundOfReturn } = require("./ReturnRefund");
+const { AppError } = require("../middleware/errorHandler");
 
 // ##############################################################################################
 // ####################### dates (date audit 2026-10-25) ########################################
@@ -27,34 +30,12 @@ const { nextNumber } = require("./NumberSequence");
 // - Delete (Q6): the units leave again at the return's own datetime, the day its money
 //   is removed from (D-10).
 // - Refund (Q8): the "Payment Returned" voucher written with a return names it in
-//   journal_vouchers.reference_number (no reader uses that column for refunds) and is
-//   kept on the return's datetime by every edit, voucher and lines together.
-
-// The refund voucher of a return: the one naming it, else (a return saved before
-// 2026-10-25) the only unnamed refund to its customer at its exact datetime. null when
-// there is none, or the old match is ambiguous. A plain read: a locking one would scan
-// (and lock) every voucher of the database, stalling its checkouts; the UPDATE that
-// moves the refund locks just that row.
-const findRefund = async (connection, database_id, stored) => {
-    const [rows] = await connection.query(
-        `SELECT jv.journal_id, jv.reference_number FROM journal_vouchers jv
-        WHERE jv.database_id = ? AND jv.journal_description = 'Payment Returned' AND jv.is_deleted = 0
-        AND (jv.reference_number = ?
-            OR (jv.reference_number IS NULL AND jv.journal_date = ?
-                AND EXISTS (SELECT 1 FROM journal_items ji
-                    WHERE ji.journal_id_fk = jv.journal_id AND ji.partner_id_fk = ?)))
-        ORDER BY jv.journal_id`,
-        [
-            database_id,
-            stored.invoice_number,
-            stored.order_datetime,
-            stored.customer_id,
-        ],
-    );
-    const named = rows.filter((r) => r.reference_number === stored.invoice_number);
-    if (named.length) return named[0].journal_id;
-    return rows.length === 1 ? rows[0].journal_id : null;
-};
+//   journal_vouchers.reference_number and is kept on the return's datetime and customer
+//   by every edit, voucher and lines together. Which refund follows which return is the
+//   link rule of models/ReturnRefund.js (number, customer and datetime): a deleted
+//   return's number is handed out again, and the new return must not adopt the refund
+//   the old one left behind. A delete removes the refund only when asked to
+//   (refund=delete); otherwise it stays, and the Returned Payments page manages it.
 
 // Raw body ids reach `?`, where mysql2 renders a JSON object as SQL: {"is_deleted":0}
 // -> `is_deleted` = 0, which turns e.g. the per-product cost UPDATE into one matching
@@ -166,6 +147,20 @@ class ReturnModel {
         user_id,
         now = nowBeirut(),
     ) {
+        // Read before the connection is taken: a pool query made while holding one
+        // waits for a second connection (ten saves at once would each hold one and
+        // wait forever), and none may follow the refund's PAY number
+        // (models/NumberSequence.js)
+        const [_4111] = await Accounts.getIdByAccountNumber("4111");
+        const [_7011] = await Accounts.getIdByAccountNumber("7011");
+        // the refund's two, when one is paid with the return
+        const [_531] = payment
+            ? await Accounts.getIdByAccountNumber("531")
+            : [];
+        const [_413] = payment
+            ? await Accounts.getIdByAccountNumber("413")
+            : [];
+
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
@@ -176,6 +171,19 @@ class ReturnModel {
                 field: "order_datetime",
                 now,
             });
+
+            // The refund's customer, the return's own: one of this tenant's live
+            // customers (another tenant's would get the payment), whose name goes on
+            // its money line. Checked before anything is written.
+            let refundCustomer = null;
+            if (payment) {
+                [[refundCustomer]] = await connection.query(
+                    `SELECT account_id, name FROM accounts
+                    WHERE account_id = ? AND database_id = ? AND is_customer = 1 AND is_deleted = 0`,
+                    [order.customer_id, database_id],
+                );
+                if (!refundCustomer) throw new AppError("Customer not found", 404);
+            }
 
             // generate invoice_number
             let [[{ number }]] = await connection.query(
@@ -194,8 +202,6 @@ class ReturnModel {
             ]);
             order.journal_voucher_id = journal_voucher.insertId;
 
-            let [_4111] = await Accounts.getIdByAccountNumber("4111");
-
             const firstItem = {
                 database_id: database_id,
                 journal_id_fk: journal_voucher.insertId,
@@ -213,7 +219,6 @@ class ReturnModel {
                 firstItem,
             );
 
-            let [_7011] = await Accounts.getIdByAccountNumber("7011");
             const secondItem = {
                 database_id: database_id,
                 journal_id_fk: journal_voucher.insertId,
@@ -304,24 +309,23 @@ class ReturnModel {
             }
 
             if (payment) {
-                // the refund is paid with the return: its datetime, never the body's
-                // payment_date, and it names the return so it can follow it (Q8)
+                // the refund is paid with the return: its datetime and its customer,
+                // never the body's payment_date or customer_id, and it names the return
+                // so it can follow it (Q8). Cash only (the return page has no Whish);
+                // the controller has checked the amount, and the customer was checked
+                // above (refundCustomer).
                 payment.payment_date = order.order_datetime;
-
-                // Read before the number is taken: from then on this transaction holds
-                // the PAY sequence row until it ends (models/NumberSequence.js)
-                let [_531] = await Accounts.getIdByAccountNumber("531");
-                let [_413] = await Accounts.getIdByAccountNumber("413");
 
                 let payment_number = await nextNumber(connection, "PAY");
 
                 //insert to vouchers and journal_items
-                let query = `INSERT INTO journal_vouchers ( database_id, journal_number, journal_date, journal_description, reference_number, total_value) VALUES (?, ?, ?, ?, ?, ?)`;
+                let query = `INSERT INTO journal_vouchers ( database_id, journal_number, journal_date, journal_description, journal_notes, reference_number, total_value) VALUES (?, ?, ?, ?, ?, ?, ?)`;
                 const [journal_voucher] = await connection.query(query, [
                     database_id,
                     payment_number,
                     payment.payment_date,
-                    "Payment Returned",
+                    Payment.RETURNED_PAYMENT,
+                    "531",
                     order.invoice_number,
                     payment.amount,
                 ]);
@@ -331,11 +335,12 @@ class ReturnModel {
                     journal_date: payment.payment_date,
                     account_id_fk: _531.id,
                     database_id: database_id,
-                    reference_number: payment.reference_number,
                     partner_id_fk: null,
 
                     debit: 0,
                     credit: payment.amount,
+                    // the name on the money line, as payments carry it (Cash history)
+                    notes: refundCustomer.name,
                 };
 
                 await connection.query(
@@ -347,8 +352,7 @@ class ReturnModel {
                     journal_id_fk: journal_voucher.insertId,
                     journal_date: payment.payment_date,
                     account_id_fk: _413.id,
-                    reference_number: payment.reference_number,
-                    partner_id_fk: payment.customer_id,
+                    partner_id_fk: refundCustomer.account_id,
                     database_id: database_id,
                     debit: payment.amount,
                     credit: 0,
@@ -372,6 +376,12 @@ class ReturnModel {
     // edit return — `user_id` is the caller's users.user_id (token), recorded as the
     // last editor; `now`: the request's Beirut stamp (requestNow)
     static async editReturn(database_id, order, items, user_id, now = nowBeirut()) {
+        // Read before the connection is taken, as addReturn does: a pool query made
+        // while holding it (and the row locks taken below) waits for a second one
+        const [_4111] = await Accounts.getIdByAccountNumber("4111");
+        const [_7011] = await Accounts.getIdByAccountNumber("7011");
+        const [_413] = await Accounts.getIdByAccountNumber("413");
+
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
@@ -401,12 +411,32 @@ class ReturnModel {
                 "0",
             )}`;
 
-            // the refund paid with this return, moved with it below (Q8)
-            const refund_id = await findRefund(
+            // the refund paid with this return (the link rule, on the stored row: its
+            // number, customer and datetime), moved with it below (Q8)
+            const refund = await refundOfReturn(
                 connection,
                 database_id,
-                orderCheck,
+                orderCheck.order_id,
             );
+            // A return moved to another customer takes its refund along (it used to stay
+            // on the old customer's balance): the new customer must be one of this
+            // tenant's live customers, whose name the refund's money line carries.
+            // Checked before anything is written.
+            let refundCustomer = null;
+            if (
+                refund &&
+                Number(order.customer_id) !== Number(orderCheck.customer_id)
+            ) {
+                const [[customer]] = isId(order.customer_id)
+                    ? await connection.query(
+                          `SELECT account_id, name FROM accounts
+                          WHERE account_id = ? AND database_id = ? AND is_customer = 1 AND is_deleted = 0`,
+                          [order.customer_id, database_id],
+                      )
+                    : [[]];
+                if (!customer) throw new AppError("Customer not found", 404);
+                refundCustomer = customer;
+            }
 
             // update inventory qty for deleted items
             let inventoryQueries = "";
@@ -515,8 +545,6 @@ class ReturnModel {
             ]);
             order.journal_voucher_id = journal_voucher.insertId;
 
-            let [_4111] = await Accounts.getIdByAccountNumber("4111");
-
             const firstItem = {
                 database_id: database_id,
                 journal_id_fk: journal_voucher.insertId,
@@ -534,7 +562,6 @@ class ReturnModel {
                 firstItem,
             );
 
-            let [_7011] = await Accounts.getIdByAccountNumber("7011");
             const secondItem = {
                 database_id: database_id,
                 journal_id_fk: journal_voucher.insertId,
@@ -583,8 +610,11 @@ class ReturnModel {
             );
 
             // Q8: the refund moves with the return — its voucher and both lines take the
-            // return's datetime, and it names the return (an old one is named from now on)
-            if (refund_id !== null) {
+            // return's datetime, and it names the return (an old one is named from now
+            // on); moved to another customer, its 413 line takes that partner and its
+            // money line that name. Its amount and money account stay.
+            if (refund) {
+                const refund_id = refund.journal_id;
                 await connection.query(
                     `UPDATE journal_vouchers SET journal_date = ?, reference_number = ? WHERE journal_id = ? AND database_id = ?`,
                     [order_datetime, order.invoice_number, refund_id, database_id],
@@ -593,6 +623,16 @@ class ReturnModel {
                     `UPDATE journal_items SET journal_date = ? WHERE journal_id_fk = ?`,
                     [order_datetime, refund_id],
                 );
+                if (refundCustomer) {
+                    await connection.query(
+                        `UPDATE journal_items SET partner_id_fk = ? WHERE journal_id_fk = ? AND account_id_fk = ?`,
+                        [refundCustomer.account_id, refund_id, _413.id],
+                    );
+                    await connection.query(
+                        `UPDATE journal_items SET notes = ? WHERE journal_id_fk = ? AND account_id_fk != ?`,
+                        [refundCustomer.name, refund_id, _413.id],
+                    );
+                }
             }
 
             await connection.commit();
@@ -627,7 +667,29 @@ class ReturnModel {
         return order;
     }
 
-    static async deleteReturn(database_id, order_id) {
+    // GET /return/:order_id/refund, asked before a delete: { refund } (null when the
+    // return has none; ReturnRefund.refundOfReturn), or null when the return is not a
+    // live one of this tenant.
+    static async getReturnRefund(database_id, order_id) {
+        const [[found]] = await pool.query(
+            `SELECT order_id FROM return_orders WHERE order_id = ? AND database_id = ? AND is_deleted = 0`,
+            [order_id, database_id],
+        );
+        if (!found) return null;
+        return { refund: await refundOfReturn(pool, database_id, order_id) };
+    }
+
+    // `deleteRefund`: the user chose to delete the return's refund with it
+    // (refund=delete); otherwise the refund stays, as it always did (older apps send no
+    // choice), and is managed on the Returned Payments page. `refundId`: the refund the
+    // user was shown (refund_id), or null (not said): when the return's refund is no
+    // longer that one (deleted or replaced since), nothing is deleted (409).
+    static async deleteReturn(
+        database_id,
+        order_id,
+        deleteRefund = false,
+        refundId = null,
+    ) {
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
@@ -669,6 +731,38 @@ class ReturnModel {
                     order_id,
                 ],
             );
+
+            // The refund paid with it (the link rule), found while the return is still
+            // there and soft-deleted like any payment, in this transaction: its voucher
+            // is locked first, as deletePayment and the Returned Payments edit do.
+            if (deleteRefund) {
+                const refund = await refundOfReturn(
+                    connection,
+                    database_id,
+                    orderCheck.order_id,
+                );
+                if (refundId !== null && refund?.journal_id !== refundId) {
+                    throw new AppError(
+                        "This return's returned payment changed since you were asked. Nothing was deleted: try again.",
+                        409,
+                    );
+                }
+                const voucher =
+                    refund &&
+                    (await Payment.lockPaymentVoucher(
+                        connection,
+                        database_id,
+                        refund.journal_id,
+                        [Payment.RETURNED_PAYMENT],
+                    ));
+                if (voucher) {
+                    await Payment.softDeleteVoucher(
+                        connection,
+                        database_id,
+                        voucher.journal_id,
+                    );
+                }
+            }
 
             //delete voucher and items
             let deleteVoucherQuery = `DELETE FROM journal_vouchers WHERE journal_id = ?`;

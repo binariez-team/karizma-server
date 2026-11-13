@@ -173,6 +173,36 @@ exports.fetchPaymentHistory = async (req, res, next) => {
     }
 };
 
+// returned payments (money paid back to customers). partner_id is bound to `?`, where
+// mysql2 renders an object as SQL: when sent, only a positive integer passes.
+exports.fetchReturnedPaymentHistory = async (req, res, next) => {
+    try {
+        const database_id = req.user.database_id;
+        const criteria = req.body;
+        const { partner_id } = criteria;
+        if (partner_id !== undefined && partner_id !== null && partner_id !== "") {
+            const id =
+                typeof partner_id === "number"
+                    ? Number.isSafeInteger(partner_id) && partner_id >= 1
+                        ? partner_id
+                        : null
+                    : toParamId(partner_id);
+            if (!id) {
+                return res.status(400).json({ message: "Invalid customer id" });
+            }
+            criteria.partner_id = id;
+        }
+        const payments = await History.fetchReturnedPaymentHistory(
+            database_id,
+            criteria,
+        );
+        res.status(200).send(payments);
+    } catch (error) {
+        // a bad search date is a 400 naming its field (HistorySearch)
+        handleDateError(error, res, next);
+    }
+};
+
 exports.fetchReturnHistory = async (req, res, next) => {
     try {
         const database_id = req.user.database_id;

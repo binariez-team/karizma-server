@@ -22,6 +22,10 @@ router.post("/returns/details", HistoryController.fetchReturnOrderItemsById);
 router.get("/return/:order_id/items", HistoryController.fetchReturnOrderItems);
 
 router.post("/payment/search", HistoryController.fetchPaymentHistory);
+router.post(
+    "/returned-payment/search",
+    HistoryController.fetchReturnedPaymentHistory,
+);
 router.post("/dispose/search", HistoryController.fetchDisposeHistory);
 router.post("/dispose-items/search", HistoryController.fetchDisposeItemsHistory);
 
