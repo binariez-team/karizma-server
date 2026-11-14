@@ -42,8 +42,7 @@ const BASES = ["retail", "wholesale", "grand"];
  * resolved, so a bad body issues no SQL at all. Unknown keys are ignored.
  *
  * @returns {{ deadDays: number, moverDays: number, categoryId: number|null,
- *   brandId: number|null, search: string|null, pattern: string|null,
- *   includeHidden: boolean }}
+ *   brandId: number|null, search: string|null, pattern: string|null }}
  */
 function parseInventoryBody(body) {
     const b = body && typeof body === "object" && !Array.isArray(body) ? body : {};
@@ -52,7 +51,9 @@ function parseInventoryBody(body) {
     const categoryId = int(b.category_id, "category_id", { min: 1, def: null });
     const brandId = int(b.brand_id, "brand_id", { min: 1, def: null });
     const pattern = search(b.search);
-    const includeHidden = bool(b.include_hidden, "include_hidden");
+    // Still checked so older apps' bodies stay valid, but no longer used: an item
+    // hidden from the sell page is only hidden there; reports always count it.
+    bool(b.include_hidden, "include_hidden");
     return {
         deadDays,
         moverDays,
@@ -61,7 +62,6 @@ function parseInventoryBody(body) {
         // echoed back trimmed; the SQL only ever sees the escaped pattern
         search: pattern === null ? null : b.search.trim(),
         pattern,
-        includeHidden,
     };
 }
 
@@ -297,7 +297,6 @@ async function getInventory({
 
         const low = r.threshold !== null && r.on_hand <= r.threshold;
         const out = r.on_hand <= 0 && (sold_window > 0 || r.threshold !== null);
-        const visible = params.includeHidden || !r.hidden_on_sell;
         return {
             ...r,
             qty,
@@ -314,8 +313,8 @@ async function getInventory({
             last_receipt: rec ? rec.last_receipt : null,
             low,
             out,
-            listLow: low && visible,
-            listOut: out && visible,
+            listLow: low,
+            listOut: out,
             // The receipt is a ledger stamp (UTC on production, 2–3 h behind Beirut), so
             // it is compared by calendar day only (Phase 0 deviation): received before
             // the cutoff's day. The last sale is Beirut time, compared to the second.
@@ -349,7 +348,7 @@ async function getInventory({
         { restricted, distinctSkus: true },
     );
 
-    // ---- Low stock and Out of stock (the hidden rule only applies here, A9)
+    // ---- Low stock and Out of stock (every item counts, hidden from sell or not)
     const lowAll = shown.filter((r) => r.listLow);
     lowAll.sort((a, b) => a.on_hand - a.threshold - (b.on_hand - b.threshold) || byName(a, b));
     const outAll = shown.filter((r) => r.listOut);
@@ -410,17 +409,15 @@ async function getInventory({
         }
         return row;
     };
-    const hiddenDropped = (flagName) =>
-        params.includeHidden ? 0 : shown.filter((r) => r[flagName] && r.hidden_on_sell).length;
 
     const low_stock = {
         count: lowAll.length,
-        hidden_count: hiddenDropped("low"),
+        hidden_count: 0, // nothing is left out; kept for older apps
         rows: lowShown.map((r) => lowRow(r, true)),
     };
     const out_of_stock = {
         count: outAll.length,
-        hidden_count: hiddenDropped("out"),
+        hidden_count: 0,
         rows: outAll.slice(0, LIST_ROWS).map((r) => lowRow(r, false)),
     };
 
@@ -778,7 +775,7 @@ async function getInventory({
             category_id: params.categoryId,
             brand_id: params.brandId,
             search: params.search,
-            include_hidden: params.includeHidden,
+            include_hidden: true, // always: older apps then show no "Include hidden" link
             filtered:
                 params.categoryId !== null || params.brandId !== null || params.pattern !== null,
         },
