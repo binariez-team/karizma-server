@@ -12,7 +12,9 @@ const { PARTNER_START_DAY } = require("../models/reports-v2/partner");
 //     app.use("/partner-shares", auth, PartnerSharesRoutes)
 //
 // and the router runs `owner` (staff → 403 before any SQL) and loadViewer below on
-// every route: tokens never expire, so the live users row is read and must still match
+// every route; for a user, loadViewer also asks the reports password, as Reports do
+// (view_reports and a valid x-reports-token). Tokens never expire, so the live users row
+// is read and must still match
 // the token (a deleted login, a changed role or tenant, or a token without database_id —
 // signed by the profile screen before its fix — answer 401 "Please log in again.";
 // middleware/auth.js already refuses the last kind). Every handler uses that
@@ -36,6 +38,14 @@ const AMOUNT_RE = /^\d{1,8}(\.\d{1,2})?$/;
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const TEXT_MAX = 255;
 const STATUSES = ["pending", "approved", "rejected", "reversed", "deleted", "all"];
+
+// A user's My shares sits behind the reports password, with the reports policies (owner,
+// 2026-11-30): the gate of middleware/reportsAccess.js, worded for this page. Same codes,
+// so the client acts on them as Reports do (unlock page, or home).
+const sharesNoReports = () =>
+    new ReportError(403, "NO_REPORTS", "My shares needs the Reports permission.");
+const sharesLocked = () =>
+    new ReportError(403, "REPORTS_LOCKED", "My shares is locked. Enter the reports password.");
 
 const fail = (error, res, next) =>
     error instanceof ReportError ? sendReportError(res, error) : next(error);
@@ -165,6 +175,14 @@ exports.loadViewer = async (req, res, next) => {
         if (viewer.userType !== "admin" && viewer.userType !== "user") {
             return res.status(403).json({ message: "Only the account owner can do this" });
         }
+        // a user: his view_reports AND the reports unlock token (x-reports-token, the
+        // header only) — the very token Reports use, so one unlock opens both, for its
+        // hour, and a password change ends both. The admin is never asked.
+        if (!viewer.isAdmin) {
+            if (!viewer.viewReports) throw sharesNoReports();
+            const unlocked = await access.verifyReportsToken(req.get("x-reports-token"), req);
+            if (!unlocked) throw sharesLocked();
+        }
         req.partner = viewer;
         return next();
     } catch (error) {
@@ -200,7 +218,8 @@ exports.create = async (req, res, next) => {
 };
 
 // POST /partner-shares/search — the admin: every user shop (optionally one); a user: his
-// own shop only, whatever the body says
+// own shop only, whatever the body says, and his own card (my_shop) when the admin has
+// turned his view_profit_share on
 exports.search = async (req, res, next) => {
     try {
         const now = nowBeirut();
@@ -229,6 +248,8 @@ exports.search = async (req, res, next) => {
             rows: found.rows,
         };
         if (admin) answer.shops = found.shops;
+        // a user's own card, only with view_profit_share (PartnerShare.search)
+        else if (found.my_shop) answer.my_shop = found.my_shop;
         return res.status(200).json(answer);
     } catch (error) {
         return fail(error, res, next);

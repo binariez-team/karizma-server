@@ -17,12 +17,57 @@ const { nowBeirut } = require("../utils/beirutTime");
 // alike.
 const ADMIN_COLUMNS = `u.user_id, u.username, u.first_name, u.last_name, u.user_type, u.last_login, u.database_id, u.edit_stock, u.correct_debt, d.profit_share_pct, d.assets_cap_usd`;
 
+// users.view_profit_share (2026-11-30): the admin lets a user see his own profit share
+// on My shares (partner-shares); off by default. It is a manual migration, so the column
+// is only read and written once it exists: a server deployed before the ALTER must never
+// break the Users screen, a profile update or My shares (the permission then reads as
+// off). Only "it exists" is cached; a missing column or a failed check is asked again on
+// the next call, so the column is used as soon as the ALTER has run, without a restart
+// (as money_transfers.confirmed_at in TransferModel).
+let viewProfitShareExists = false;
+const hasViewProfitShare = async (runner = pool) => {
+    if (viewProfitShareExists) return true;
+    try {
+        const [rows] = await runner.query(
+            `SELECT 1 FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users'
+            AND COLUMN_NAME = 'view_profit_share'`,
+        );
+        viewProfitShareExists = rows.length > 0;
+    } catch (error) {
+        console.error("view_profit_share column check failed:", error.message);
+    }
+    return viewProfitShareExists;
+};
+
+// view_profit_share as a column of `users u`, or a 0 while the column is not there yet
+const viewProfitShareColumn = async () =>
+    (await hasViewProfitShare()) ? "u.view_profit_share" : "0 AS view_profit_share";
+
+// The admin Users screen's columns (ADMIN_COLUMNS) with view_profit_share
+const adminColumns = async () => `${ADMIN_COLUMNS}, ${await viewProfitShareColumn()}`;
+
 class User {
+    // Whether users.view_profit_share exists yet (see hasViewProfitShare above)
+    static hasViewProfitShare = hasViewProfitShare;
+
+    // Whether this live login may see its own profit share on My shares: the flag, read
+    // from the row on every call (never the token), so the admin's switch counts at the
+    // user's next load. False while the column is not there yet.
+    static async viewsProfitShare(user_id) {
+        if (!(await hasViewProfitShare())) return false;
+        const [[row]] = await pool.query(
+            `SELECT view_profit_share FROM users WHERE user_id = ? AND is_deleted = 0`,
+            [Number(user_id)],
+        );
+        return Boolean(Number(row?.view_profit_share ?? 0));
+    }
+
     // get all users except admin, with their tenant's profit share and assets cap (raw
     // DECIMAL strings; null when the tenant row is missing)
     static async getAll() {
         const [rows] = await pool.query(
-            `SELECT ${ADMIN_COLUMNS} FROM users u LEFT JOIN user_database d ON d.database_id = u.database_id WHERE u.user_type = 'user' AND u.is_deleted = 0`,
+            `SELECT ${await adminColumns()} FROM users u LEFT JOIN user_database d ON d.database_id = u.database_id WHERE u.user_type = 'user' AND u.is_deleted = 0`,
         );
         return rows;
     }
@@ -32,7 +77,7 @@ class User {
     // and answers with the same permission flags. Never the password hash.
     static async getById(id) {
         const [rows] = await pool.query(
-            `SELECT user_id, username, first_name, last_name, user_type, last_login, database_id, view_purchases, view_stock, edit_invoice, view_reports, deliver_items, view_expenses, view_cash, view_cost, transfer_money, edit_stock, correct_debt FROM users WHERE user_id = ?`,
+            `SELECT u.user_id, u.username, u.first_name, u.last_name, u.user_type, u.last_login, u.database_id, u.view_purchases, u.view_stock, u.edit_invoice, u.view_reports, u.deliver_items, u.view_expenses, u.view_cash, u.view_cost, u.transfer_money, u.edit_stock, u.correct_debt, ${await viewProfitShareColumn()} FROM users u WHERE u.user_id = ?`,
             id,
         );
         return rows;
@@ -43,7 +88,7 @@ class User {
     // share and assets cap, as in getAll.
     static async getForAdmin(id) {
         const [rows] = await pool.query(
-            `SELECT ${ADMIN_COLUMNS} FROM users u LEFT JOIN user_database d ON d.database_id = u.database_id WHERE u.user_id = ?`,
+            `SELECT ${await adminColumns()} FROM users u LEFT JOIN user_database d ON d.database_id = u.database_id WHERE u.user_id = ?`,
             id,
         );
         return rows;

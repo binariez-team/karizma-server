@@ -57,6 +57,8 @@ exports.updateProfile = async (req, res, next) => {
                     transfer_money: result.transfer_money,
                     edit_stock: result.edit_stock,
                     correct_debt: result.correct_debt,
+                    // 0 until the column exists (UserModel.hasViewProfitShare)
+                    view_profit_share: result.view_profit_share ?? 0,
                 },
             };
             res.status(200).send(updatedUser);

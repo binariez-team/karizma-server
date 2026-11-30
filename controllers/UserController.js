@@ -1,11 +1,20 @@
 const User = require("../models/UserModel");
 
-// users.edit_stock / users.correct_debt are TINYINT(1) NOT NULL DEFAULT 0. The dialog
-// sends a boolean; a null (e.g. from a client built before the toggle existed) would
-// fail the write under STRICT_TRANS_TABLES, so coerce whatever arrives to 0/1.
-const normalizePermissions = (user) => {
+// users.edit_stock / users.correct_debt / users.view_profit_share are TINYINT(1) NOT
+// NULL DEFAULT 0. The dialog sends a boolean; a null (e.g. from a client built before the
+// toggle existed) would fail the write under STRICT_TRANS_TABLES, so coerce whatever
+// arrives to 0/1. view_profit_share is a manual migration: until the column exists it
+// is dropped from the body, so `users SET ?` never names a column that is not there.
+const normalizePermissions = async (user) => {
     if ("edit_stock" in user) user.edit_stock = user.edit_stock ? 1 : 0;
     if ("correct_debt" in user) user.correct_debt = user.correct_debt ? 1 : 0;
+    if ("view_profit_share" in user) {
+        if (await User.hasViewProfitShare()) {
+            user.view_profit_share = user.view_profit_share ? 1 : 0;
+        } else {
+            delete user.view_profit_share;
+        }
+    }
 };
 
 // The user's profit share (D3) and assets cap (D6) live on his tenant row
@@ -75,7 +84,7 @@ exports.createUser = async (req, res, next) => {
             res.status(406).send({ message: "Username already exists" });
         } else {
             // create user
-            normalizePermissions(user);
+            await normalizePermissions(user);
             let result = await User.create(user, tenant.settings);
             let [createdUser] = await User.getForAdmin(result.insertId);
             res.status(201).send(createdUser);
@@ -112,7 +121,7 @@ exports.updateUser = async (req, res, next) => {
             }
             user.database_id = existing.database_id;
 
-            normalizePermissions(user);
+            await normalizePermissions(user);
             await User.update(user, tenant.settings);
             const [updatedUser] = await User.getForAdmin(user.user_id);
             res.status(201).send(updatedUser);

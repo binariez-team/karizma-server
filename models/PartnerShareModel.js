@@ -5,6 +5,7 @@ const { loadDirectory, buildTenants } = require("./reports-v2/scope");
 const { monthOf, monthBounds } = require("./reports-v2/dates");
 const M = require("./reports-v2/metrics");
 const P = require("./reports-v2/partner");
+const User = require("./UserModel");
 
 // Partner shares taken (plan §8 Phase 7.1 parts C–E; owner answers 2026-10-22).
 //
@@ -439,12 +440,14 @@ class PartnerShare {
     }
 
     /**
-     * The list (and, for the admin, the shop cards and the approve previews).
+     * The list (and, for the admin, the shop cards and the approve previews; for a user
+     * with view_profit_share, his own card as my_shop).
      *
      * @param {object} viewer  access.loadViewer()
      * @param {{ status: string, databaseId: number|null, limit: number, offset: number }} q
      * @param {moment.Moment} now  Beirut now
-     * @returns {Promise<{ set_up: boolean, total: number, rows: object[], shops?: object[] }>}
+     * @returns {Promise<{ set_up: boolean, total: number, rows: object[], shops?: object[],
+     *   my_shop?: object }>}
      */
     static async search(viewer, q, now) {
         const admin = viewer.isAdmin;
@@ -500,11 +503,65 @@ class PartnerShare {
             }
         }
         const rows = list.map(PartnerShare.shareRow);
-        if (!admin) return { set_up: true, total, rows };
+
+        if (!admin) {
+            // a user: his own card (untaken, earned, taken, pending, Cash and Whish) only
+            // while the admin has his view_profit_share on — read from the live row on
+            // every search, never from the token, so the switch counts at the next load
+            const answer = { set_up: true, total, rows };
+            if (await User.viewsProfitShare(viewer.userId)) {
+                const own = buildTenants(await loadDirectory(), {
+                    reports: { isAdmin: false, databaseId: viewer.databaseId },
+                }).filter((t) => t.role === "user");
+                if (own.length) {
+                    const { shops } = await PartnerShare.shopCards(own, ids, now);
+                    answer.my_shop = shops[0];
+                }
+            }
+            return answer;
+        }
 
         // ---- admin: one card per user shop (inactive ones included, chip order) and a
         // preview on every pending row, as if only that entry were approved (PA6, PA7,
-        // PA16). Earned and taken through the current month; pending always.
+        // PA16)
+        const { shops, accountOf, cashOf, lastMonth } = await PartnerShare.shopCards(
+            users,
+            ids,
+            now,
+        );
+
+        const monthStart = monthBounds(lastMonth).lo;
+        for (const row of rows) {
+            if (row.status !== "pending" || row.deleted !== null) continue;
+            const a = accountOf(row.database_id);
+            const c = cashOf(row.database_id);
+            const amountC = toCents(row.amount);
+            const balance = row.money_account === "532" ? c.whish_c : c.cash_c;
+            const untakenAfter = a.untaken_c - amountC;
+            row.preview = {
+                account_balance: toMoney(balance),
+                account_balance_after: toMoney(balance - amountC),
+                untaken_profit_share_after: toMoney(untakenAfter),
+                negative_balance: balance - amountC < 0,
+                overdraws: untakenAfter < 0,
+                closed_month: row.taken_at < monthStart,
+            };
+        }
+        return { set_up: true, total, rows, shops };
+    }
+
+    /**
+     * The shop cards: for each user tenant given, the profit share earned and taken
+     * through the current month (M31, M32, at its current share %), what is left
+     * untaken (M33, signed), its pending entries, and its recorded Cash and Whish. The
+     * admin gets one per user shop; a user with view_profit_share, his own. Also hands
+     * back the per-tenant readers the admin's approve previews use.
+     *
+     * @param {object[]} users  buildTenants() rows of user shops
+     * @param {object} ids  getAccountIds()
+     * @param {moment.Moment} now  Beirut now
+     */
+    static async shopCards(users, ids, now) {
         const U = users.map((t) => t.database_id);
         const lastMonth = monthOf(now);
         const memo = Promise.resolve(ids);
@@ -544,25 +601,7 @@ class PartnerShare {
                 whish: toMoney(c.whish_c),
             };
         });
-
-        const monthStart = monthBounds(lastMonth).lo;
-        for (const row of rows) {
-            if (row.status !== "pending" || row.deleted !== null) continue;
-            const a = accountOf(row.database_id);
-            const c = cashOf(row.database_id);
-            const amountC = toCents(row.amount);
-            const balance = row.money_account === "532" ? c.whish_c : c.cash_c;
-            const untakenAfter = a.untaken_c - amountC;
-            row.preview = {
-                account_balance: toMoney(balance),
-                account_balance_after: toMoney(balance - amountC),
-                untaken_profit_share_after: toMoney(untakenAfter),
-                negative_balance: balance - amountC < 0,
-                overdraws: untakenAfter < 0,
-                closed_month: row.taken_at < monthStart,
-            };
-        }
-        return { set_up: true, total, rows, shops };
+        return { shops, accountOf, cashOf, lastMonth };
     }
 }
 
